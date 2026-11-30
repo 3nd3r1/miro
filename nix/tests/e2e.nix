@@ -5,6 +5,7 @@
 }:
 let
   model = models.qwen25-05b;
+  devKeys = ../../keys/dev;
 
   siteABase = {
     imports = [ ../sites/site-a.nix ];
@@ -57,6 +58,7 @@ pkgs.testers.runNixOSTest {
           additionalPaths = [
             nodes.site_a_v2.system.build.toplevel
             model.file
+            devKeys
           ];
         };
 
@@ -90,6 +92,9 @@ pkgs.testers.runNixOSTest {
       model_file = "${model.file}"
       model_name = "${model.name}"
       model_sha256 = "${model.sha256}"
+      dev_keys = "${devKeys}"
+      hub_key = f"{dev_keys}/hub.key"
+      nix_key = f"{dev_keys}/nix-cache.sec"
       hub_state = "/var/lib/miro-hub/state.json"
       out_root = Path(os.environ["out"])
 
@@ -99,34 +104,48 @@ pkgs.testers.runNixOSTest {
       site_a.wait_for_unit("multi-user.target")
       site_a.wait_for_unit("miro-agent.path")
 
-      # Confirm site-a has no network interfaces beyond loopback and boots on v1.
+      # Confirm site-a has no network beyond loopback, enforces require-sigs, trusts only hub Nix key, and boots on v1.
       ifaces = site_a.succeed("ls /sys/class/net").strip().split()
       assert ifaces == ["lo"], f"expected only loopback interface, got {ifaces}"
+      nix_conf = site_a.succeed("cat /etc/nix/nix.conf")
+      assert "require-sigs = true" in nix_conf, nix_conf
+      assert "miro-dev-1:" in nix_conf, nix_conf
+      assert "cache.nixos.org" not in nix_conf, nix_conf
       assert site_a.succeed("cat /etc/miro-release").strip() == "v1"
       site_a.fail(f"test -e /var/lib/miro/models/{model_sha256}")
 
-      # 1. Hub exports an unsigned bundle for site-a v2.
+      # 1. Hub exports a signed bundle for site-a v2 (signed Nix cache + manifest.sig).
       hub.succeed(
         f"miro export --state {hub_state} --system {site_a_v2} "
         f"--model {model_file} --model-name {model_name} "
+        f"--hub-key {hub_key} --nix-key {nix_key} "
         f"site-a /var/lib/miro-hub/outbound/site-a-seq-0001"
       )
+      hub.succeed("test -f /var/lib/miro-hub/outbound/site-a-seq-0001/manifest.sig")
+      hub.succeed("grep -q '^Sig: miro-dev-1:' /var/lib/miro-hub/outbound/site-a-seq-0001/cache/*.narinfo")
+
       before_status = hub.succeed(f"miro status --state {hub_state}")
       assert "desired: seq=1" in before_status, before_status
       assert "actual:  none" in before_status, before_status
       assert "site-a-seq-0001(seq=1)" in before_status, before_status
 
-      # 2. Courier pulls the bundle off the hub onto the host transfer staging area.
+      # 2. Courier pulls the signed bundle off the hub onto the host transfer staging area.
       hub.copy_from_machine("/var/lib/miro-hub/outbound/site-a-seq-0001", "courier/outbound")
       bundle_host_dir = out_root / "courier" / "outbound" / "site-a-seq-0001"
       assert (bundle_host_dir / "manifest.json").is_file()
+      assert (bundle_host_dir / "manifest.sig").is_file()
 
-      # 3. Partial copy test: deliver cache/ and manifest.json without models/<sha256>.
-      site_a.copy_from_host(str(bundle_host_dir / "cache"), "/var/lib/miro/transfer/inbound/cache")
+      # 3. Partial copy test: deliver cache/, manifest.json, and manifest.sig without models/<sha256>.
+      site_a.copy_from_host(str(bundle_host_dir / "cache"), "/var/lib/miro/transfer/.seq1-staging/cache")
       site_a.copy_from_host(
         str(bundle_host_dir / "manifest.json"),
-        "/var/lib/miro/transfer/inbound/manifest.json",
+        "/var/lib/miro/transfer/.seq1-staging/manifest.json",
       )
+      site_a.copy_from_host(
+        str(bundle_host_dir / "manifest.sig"),
+        "/var/lib/miro/transfer/.seq1-staging/manifest.sig",
+      )
+      site_a.succeed("mv /var/lib/miro/transfer/.seq1-staging /var/lib/miro/transfer/inbound/site-a-seq-0001")
 
       # miro-agent.path triggers miro-agent, which must defer the incomplete bundle.
       site_a.wait_until_succeeds(
@@ -139,17 +158,17 @@ pkgs.testers.runNixOSTest {
       site_a.fail("test -e /var/lib/miro/agent-state.json")
       site_a.fail("test -e /var/lib/miro/transfer/status-out/status.json")
 
-      # 4. Courier finishes copying the remaining model weights into inbound/.
-      # Stage outside inbound/ and move into inbound/models so miro-agent.path fires once complete.
-      site_a.copy_from_host(str(bundle_host_dir / "models"), "/var/lib/miro/transfer/.models-staging")
-      site_a.succeed("mv /var/lib/miro/transfer/.models-staging /var/lib/miro/transfer/inbound/models")
+      # 4. Courier completes the bundle with model weights and atomically places it in inbound/.
+      site_a.succeed("mv /var/lib/miro/transfer/inbound/site-a-seq-0001 /var/lib/miro/transfer/.seq1-staging")
+      site_a.copy_from_host(str(bundle_host_dir / "models"), "/var/lib/miro/transfer/.seq1-staging/models")
+      site_a.succeed("mv /var/lib/miro/transfer/.seq1-staging /var/lib/miro/transfer/inbound/site-a-seq-0001")
 
       # Clean up the large outbound bundle from $out so the check output stays small.
       shutil.rmtree(out_root / "courier" / "outbound")
 
-      # 5. Wait for miro-agent.path -> miro-agent.service to activate v2 and write status.
+      # 5. Wait for miro-agent.path -> miro-agent.service to verify signatures, activate v2, and write signed status.
       site_a.wait_until_succeeds(
-        "test -f /var/lib/miro/transfer/status-out/status.json",
+        "test -f /var/lib/miro/transfer/status-out/status.sig",
         timeout=datetime.timedelta(seconds=180),
       )
       site_a.wait_until_succeeds(
@@ -178,20 +197,64 @@ pkgs.testers.runNixOSTest {
       completion = json.loads(resp)["choices"][0]["message"]["content"].strip()
       assert len(completion) > 0, f"expected non-empty completion, got {resp}"
 
-      # 6. Courier carries status-out/ back to the hub.
-      site_a.copy_from_machine("/var/lib/miro/transfer/status-out", "courier/status")
-      status_host_dir = out_root / "courier" / "status" / "status-out"
+      # 6. Courier carries signed status-out/ back to the hub.
+      site_a.copy_from_machine("/var/lib/miro/transfer/status-out", "courier/status-1")
+      status_host_dir = out_root / "courier" / "status-1" / "status-out"
       assert (status_host_dir / "status.json").is_file()
-      hub.copy_from_host(str(status_host_dir), "/var/lib/miro-hub/status-in/site-a")
+      assert (status_host_dir / "status.sig").is_file()
+      hub.copy_from_host(str(status_host_dir), "/var/lib/miro-hub/status-in/site-a-1")
 
-      # 7. Hub ingests status and reports site-a updated and healthy.
-      hub.succeed(f"miro import-status --state {hub_state} /var/lib/miro-hub/status-in/site-a")
+      # 7. Hub verifies status.sig and reports site-a updated and healthy.
+      hub.succeed(
+        f"miro import-status --state {hub_state} --site-keys-dir {dev_keys} /var/lib/miro-hub/status-in/site-a-1"
+      )
       after_status = hub.succeed(f"miro status --state {hub_state}")
       print(after_status)
       assert "site: site-a" in after_status, after_status
       assert f"desired: seq=1 system={site_a_v2} model={model_sha256}" in after_status, after_status
       assert f"system={site_a_v2} model={model_sha256} health=healthy (ok)" in after_status, after_status
       assert "pending: none" in after_status, after_status
+
+      # 8. Deliver a tampered/bad-signature bundle to site-a and verify rejection without changing v2.
+      site_a.succeed(
+        "mkdir -p /var/lib/miro/transfer/.tampered && "
+        "cp /var/lib/miro/transfer/inbound/site-a-seq-0001/manifest.sig /var/lib/miro/transfer/.tampered/manifest.sig && "
+        "jq '.sequence = 2 | .bundle_id = \"site-a-seq-0002-tampered\"' "
+        "/var/lib/miro/transfer/inbound/site-a-seq-0001/manifest.json > /var/lib/miro/transfer/.tampered/manifest.json && "
+        "mv /var/lib/miro/transfer/.tampered /var/lib/miro/transfer/inbound/site-a-seq-0002-tampered"
+      )
+      site_a.wait_until_succeeds(
+        "test \"$(jq '.rollout_events | length' /var/lib/miro/transfer/status-out/status.json)\" -eq 2",
+        timeout=datetime.timedelta(seconds=60),
+      )
+      site_a.wait_until_succeeds(
+        "test \"$(systemctl show -p ActiveState --value miro-agent.service)\" = inactive"
+      )
+      assert site_a.succeed("cat /etc/miro-release").strip() == "v2"
+      assert site_a.succeed("readlink -f /run/current-system").strip() == site_a_v2
+
+      # 9. Deliver a validly signed replayed bundle (seq=1 <= last_applied_sequence 1) in a new inbound directory.
+      site_a.succeed(
+        "cp -al /var/lib/miro/transfer/inbound/site-a-seq-0001 /var/lib/miro/transfer/.replay-seq-1 && "
+        "mv /var/lib/miro/transfer/.replay-seq-1 /var/lib/miro/transfer/inbound/replay-seq-1"
+      )
+      site_a.wait_until_succeeds(
+        "test \"$(jq '.rollout_events | length' /var/lib/miro/transfer/status-out/status.json)\" -eq 3",
+        timeout=datetime.timedelta(seconds=60),
+      )
+      site_a.wait_until_succeeds(
+        "test \"$(systemctl show -p ActiveState --value miro-agent.service)\" = inactive"
+      )
+      assert site_a.succeed("cat /etc/miro-release").strip() == "v2"
+      assert site_a.succeed("readlink -f /run/current-system").strip() == site_a_v2
+
+      # 10. Courier returns updated signed status to hub; verify both rejections are recorded on hub.
+      site_a.copy_from_machine("/var/lib/miro/transfer/status-out", "courier/status-2")
+      status2_host_dir = out_root / "courier" / "status-2" / "status-out"
+      hub.copy_from_host(str(status2_host_dir), "/var/lib/miro-hub/status-in/site-a-2")
+      hub.succeed(
+        f"miro import-status --state {hub_state} --site-keys-dir {dev_keys} /var/lib/miro-hub/status-in/site-a-2"
+      )
 
       status_json = json.loads(hub.succeed(f"miro status --state {hub_state} --json"))
       actual = status_json["sites"]["site-a"]["actual"]
@@ -200,5 +263,24 @@ pkgs.testers.runNixOSTest {
       assert actual["current_model_sha256"] == model_sha256, actual
       assert actual["health"]["healthy"] is True, actual
       assert actual["current_generation"] >= 1, actual
+      events = actual["rollout_events"]
+      assert len(events) == 3, events
+      assert events[0]["outcome"] == "applied", events
+      assert events[1]["outcome"] == "rejected" and "invalid signature" in events[1]["reason"], events
+      assert events[2]["outcome"] == "rejected" and "replayed or stale sequence" in events[2]["reason"], events
+
+      # 11. Hub must reject a tampered status bundle without overwriting valid hub state.
+      hub.succeed(
+        "cp -r /var/lib/miro-hub/status-in/site-a-2 /var/lib/miro-hub/status-in/site-a-tampered && "
+        "jq '.health.message = \"forged\" | .last_applied_sequence = 99' "
+        "/var/lib/miro-hub/status-in/site-a-2/status.json > /var/lib/miro-hub/status-in/site-a-tampered/status.json"
+      )
+      hub.fail(
+        f"miro import-status --state {hub_state} --site-keys-dir {dev_keys} /var/lib/miro-hub/status-in/site-a-tampered"
+      )
+      after_tamper = json.loads(hub.succeed(f"miro status --state {hub_state} --json"))
+      actual_after_tamper = after_tamper["sites"]["site-a"]["actual"]
+      assert actual_after_tamper["last_applied_sequence"] == 1, actual_after_tamper
+      assert actual_after_tamper["health"]["message"] == "ok", actual_after_tamper
     '';
 }
