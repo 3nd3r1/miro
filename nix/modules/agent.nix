@@ -62,6 +62,18 @@ in
       description = "Maximum duration to wait for the local inference health endpoint.";
     };
 
+    inferenceUrl = lib.mkOption {
+      type = lib.types.str;
+      default = "http://127.0.0.1:8080";
+      description = "Local OpenAI-compatible inference base URL used by the eval gate.";
+    };
+
+    evalTimeout = lib.mkOption {
+      type = lib.types.str;
+      default = "120s";
+      description = "Maximum duration to run a bundle eval suite against local inference.";
+    };
+
     inferenceUnit = lib.mkOption {
       type = lib.types.str;
       default = "llama-cpp.service";
@@ -164,6 +176,10 @@ in
           cfg.healthUrl
           "--health-timeout"
           cfg.healthTimeout
+          "--inference-url"
+          cfg.inferenceUrl
+          "--eval-timeout"
+          cfg.evalTimeout
           "--inference-unit"
           cfg.inferenceUnit
           "--hub-pub-key"

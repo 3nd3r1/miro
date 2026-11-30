@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/3nd3r1/miro/internal/bundle"
+	"github.com/3nd3r1/miro/internal/eval"
 	"github.com/3nd3r1/miro/internal/status"
 )
 
@@ -1106,6 +1107,260 @@ func TestAgentRollbackHealthFailureRecordsRollbackFailed(t *testing.T) {
 	}
 	if len(sb.RolloutEvents) != 2 || sb.RolloutEvents[1].Outcome != "rollback_failed" ||
 		!strings.Contains(sb.RolloutEvents[1].Reason, "rollback health check failed") {
+		t.Fatalf("unexpected rollout events: %+v", sb.RolloutEvents)
+	}
+}
+
+type fakeEvalRunner struct {
+	fn    func(suite *eval.Suite) (*eval.Result, error)
+	calls int
+}
+
+func (f *fakeEvalRunner) Run(_ context.Context, _ string, suite *eval.Suite) (*eval.Result, error) {
+	f.calls++
+	return f.fn(suite)
+}
+
+func writeTestBundleWithEval(
+	t *testing.T,
+	dir, siteID string,
+	seq uint64,
+	targetSystem string,
+	modelData []byte,
+	evalName, evalJSON string,
+	signKey ed25519.PrivateKey,
+) string {
+	t.Helper()
+	modelSum := writeTestBundle(t, dir, siteID, seq, targetSystem, modelData, nil)
+	evalBytes := []byte(evalJSON)
+	evalPath := filepath.Join(dir, bundle.EvalDir, evalName)
+	if err := os.MkdirAll(filepath.Dir(evalPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(evalPath, evalBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m, err := bundle.ReadManifest(filepath.Join(dir, bundle.ManifestFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := eval.ReadSuite(evalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.EvalSuite = s.Name
+	m.EvalFile = &bundle.FileChecksum{
+		Path:   evalName,
+		SHA256: sha256Hex(evalBytes),
+		Size:   int64(len(evalBytes)),
+	}
+	if err := bundle.WriteSignedManifest(dir, m, signKey); err != nil {
+		t.Fatal(err)
+	}
+	return modelSum
+}
+
+func TestAgentEvalGatePassCommitsAndFailRollsBackNoFlap(t *testing.T) {
+	tmp := t.TempDir()
+	keys := generateAgentTestKeys(t, tmp)
+	inboundDir := filepath.Join(tmp, "inbound")
+	statusOutDir := filepath.Join(tmp, "status-out")
+	statePath := filepath.Join(tmp, "agent-state.json")
+	modelsDir := filepath.Join(tmp, "models")
+	profileDir := filepath.Join(tmp, "profiles")
+	if err := os.MkdirAll(profileDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	sysV1 := filepath.Join(tmp, "nix-store-sys-v1")
+	sysV2 := filepath.Join(tmp, "nix-store-sys-v2-bad-eval")
+	passSuiteJSON := `{"name":"basic-smoke","pass_threshold":1,"cases":[{"name":"c1","prompt":"hi","contains":"hi"}]}`
+	failSuiteJSON := `{"name":"failing-gate","pass_threshold":1,"cases":[{"name":"c1","prompt":"hi","contains":"NOPE"}]}`
+	modelV1 := writeTestBundleWithEval(
+		t, filepath.Join(inboundDir, "site-a-seq-1"), "site-a", 1, sysV1, []byte("model-v1"),
+		"basic.json", passSuiteJSON, keys.hubPriv,
+	)
+
+	activeSys := ""
+	gen := 0
+	runner := &fakeRunner{
+		fn: func(name string, args []string) (string, error) {
+			if name == "nix-env" && len(args) > 0 {
+				activeSys = args[len(args)-1]
+				gen++
+				setupProfileSymlink(t, profileDir, activeSys, gen)
+			}
+			return "", nil
+		},
+	}
+	evalRunner := &fakeEvalRunner{
+		fn: func(suite *eval.Suite) (*eval.Result, error) {
+			if suite.Name == "basic-smoke" {
+				return &eval.Result{
+					Suite:         suite.Name,
+					Passed:        true,
+					PassedCases:   1,
+					TotalCases:    1,
+					PassRate:      1.0,
+					PassThreshold: 1.0,
+				}, nil
+			}
+			return &eval.Result{
+				Suite:         suite.Name,
+				Passed:        false,
+				PassedCases:   0,
+				TotalCases:    1,
+				PassRate:      0.0,
+				PassThreshold: 1.0,
+			}, nil
+		},
+	}
+
+	agent := &Agent{
+		Cfg: Config{
+			SiteID:         "site-a",
+			InboundDir:     inboundDir,
+			StatusOutDir:   statusOutDir,
+			StatePath:      statePath,
+			ModelsDir:      modelsDir,
+			SystemProfile:  filepath.Join(profileDir, "system"),
+			HealthURL:      "http://127.0.0.1:8080/health",
+			InferenceURL:   "http://127.0.0.1:8080",
+			HealthTimeout:  50 * time.Millisecond,
+			HealthInterval: 5 * time.Millisecond,
+			EvalTimeout:    5 * time.Second,
+			InferenceUnit:  "llama-cpp.service",
+			HubPubKeyPath:  keys.hubPubPath,
+			SiteKeyPath:    keys.siteKeyPath,
+		},
+		Runner: runner,
+		Health: &fakeHealth{},
+		Eval:   evalRunner,
+	}
+
+	// Step 1: Passing eval commits seq=1.
+	if err := agent.Reconcile(context.Background()); err != nil {
+		t.Fatalf("Reconcile seq=1: %v", err)
+	}
+	sb1, err := status.ReadVerifiedDir(statusOutDir, keys.sitePub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sb1.LastAppliedSequence != 1 || sb1.EvalResult == nil || !sb1.EvalResult.Passed || sb1.EvalResult.Suite != "basic-smoke" {
+		t.Fatalf("unexpected status after passing eval: %+v", sb1)
+	}
+
+	// Step 2: Failing eval rolls back seq=2 to sysV1 even though health is green.
+	writeTestBundleWithEval(
+		t, filepath.Join(inboundDir, "site-a-seq-2"), "site-a", 2, sysV2, []byte("model-v2"),
+		"failing.json", failSuiteJSON, keys.hubPriv,
+	)
+	if err := agent.Reconcile(context.Background()); err != nil {
+		t.Fatalf("Reconcile seq=2 eval rollback: %v", err)
+	}
+	if activeSys != sysV1 {
+		t.Fatalf("expected rollback to %s, got %s", sysV1, activeSys)
+	}
+	sb2, err := status.ReadVerifiedDir(statusOutDir, keys.sitePub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sb2.LastAppliedSequence != 1 || sb2.CurrentSystem != sysV1 || sb2.CurrentModelSHA256 != modelV1 || !sb2.Health.Healthy {
+		t.Fatalf("unexpected status after eval rollback: %+v", sb2)
+	}
+	if sb2.EvalResult == nil || sb2.EvalResult.Passed || sb2.EvalResult.Suite != "failing-gate" {
+		t.Fatalf("expected failing eval result in status, got %+v", sb2.EvalResult)
+	}
+	if len(sb2.RolloutEvents) != 2 || sb2.RolloutEvents[1].Outcome != "rolled_back" ||
+		!strings.Contains(sb2.RolloutEvents[1].Reason, "eval gate failed") {
+		t.Fatalf("unexpected rollout events after eval rollback: %+v", sb2.RolloutEvents)
+	}
+
+	// Step 3: Rerun with eval-failed seq=2 still in inbound/ must not flap.
+	callsBefore := len(runner.calls)
+	evalCallsBefore := evalRunner.calls
+	if err := agent.Reconcile(context.Background()); err != nil {
+		t.Fatalf("Reconcile no-flap: %v", err)
+	}
+	if len(runner.calls) != callsBefore || evalRunner.calls != evalCallsBefore {
+		t.Fatalf("expected no-flap rerun, got runner=%v evalCalls=%d", runner.calls[callsBefore:], evalRunner.calls)
+	}
+}
+
+func TestAgentEvalGateRunnerErrorRollsBack(t *testing.T) {
+	tmp := t.TempDir()
+	keys := generateAgentTestKeys(t, tmp)
+	inboundDir := filepath.Join(tmp, "inbound")
+	statusOutDir := filepath.Join(tmp, "status-out")
+	statePath := filepath.Join(tmp, "agent-state.json")
+	modelsDir := filepath.Join(tmp, "models")
+	profileDir := filepath.Join(tmp, "profiles")
+	if err := os.MkdirAll(profileDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	sysV1 := filepath.Join(tmp, "nix-store-sys-v1")
+	sysV2 := filepath.Join(tmp, "nix-store-sys-v2-eval-err")
+	writeTestBundle(t, filepath.Join(inboundDir, "site-a-seq-1"), "site-a", 1, sysV1, []byte("model-v1"), keys.hubPriv)
+
+	activeSys := ""
+	gen := 0
+	runner := &fakeRunner{
+		fn: func(name string, args []string) (string, error) {
+			if name == "nix-env" && len(args) > 0 {
+				activeSys = args[len(args)-1]
+				gen++
+				setupProfileSymlink(t, profileDir, activeSys, gen)
+			}
+			return "", nil
+		},
+	}
+
+	agent := &Agent{
+		Cfg: Config{
+			SiteID:         "site-a",
+			InboundDir:     inboundDir,
+			StatusOutDir:   statusOutDir,
+			StatePath:      statePath,
+			ModelsDir:      modelsDir,
+			SystemProfile:  filepath.Join(profileDir, "system"),
+			HealthURL:      "http://127.0.0.1:8080/health",
+			HealthTimeout:  50 * time.Millisecond,
+			HealthInterval: 5 * time.Millisecond,
+			InferenceUnit:  "llama-cpp.service",
+			HubPubKeyPath:  keys.hubPubPath,
+			SiteKeyPath:    keys.siteKeyPath,
+		},
+		Runner: runner,
+		Health: &fakeHealth{},
+		Eval: &fakeEvalRunner{
+			fn: func(_ *eval.Suite) (*eval.Result, error) {
+				return nil, errors.New("inference timeout")
+			},
+		},
+	}
+
+	if err := agent.Reconcile(context.Background()); err != nil {
+		t.Fatalf("Reconcile seq=1: %v", err)
+	}
+
+	suiteJSON := `{"name":"basic-smoke","pass_threshold":1,"cases":[{"name":"c1","prompt":"hi","contains":"hi"}]}`
+	writeTestBundleWithEval(
+		t, filepath.Join(inboundDir, "site-a-seq-2"), "site-a", 2, sysV2, []byte("model-v2"),
+		"basic.json", suiteJSON, keys.hubPriv,
+	)
+	if err := agent.Reconcile(context.Background()); err != nil {
+		t.Fatalf("Reconcile seq=2 eval error rollback: %v", err)
+	}
+	if activeSys != sysV1 {
+		t.Fatalf("expected rollback to %s, got %s", sysV1, activeSys)
+	}
+	sb, err := status.ReadVerifiedDir(statusOutDir, keys.sitePub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sb.RolloutEvents) != 2 || sb.RolloutEvents[1].Outcome != "rolled_back" ||
+		!strings.Contains(sb.RolloutEvents[1].Reason, "eval gate error") {
 		t.Fatalf("unexpected rollout events: %+v", sb.RolloutEvents)
 	}
 }

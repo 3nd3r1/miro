@@ -66,6 +66,8 @@ func runReconcile(
 	healthURL := fs.String("health-url", "http://127.0.0.1:8080/health", "local inference health URL")
 	healthTimeout := fs.Duration("health-timeout", 60*time.Second, "timeout waiting for inference health")
 	healthInterval := fs.Duration("health-interval", time.Second, "poll interval for inference health")
+	inferenceURL := fs.String("inference-url", "http://127.0.0.1:8080", "local OpenAI-compatible inference base URL")
+	evalTimeout := fs.Duration("eval-timeout", 120*time.Second, "timeout running bundle eval suite")
 	inferenceUnit := fs.String("inference-unit", "llama-cpp.service", "systemd unit to ensure started after switch")
 	hubPubKey := fs.String("hub-pub-key", os.Getenv("MIRO_HUB_PUB_KEY"), "path to trusted hub ed25519 public key PEM")
 	siteKey := fs.String("site-key", os.Getenv("MIRO_SITE_KEY"), "path to site ed25519 private key PEM")
@@ -89,6 +91,8 @@ func runReconcile(
 			HealthURL:      *healthURL,
 			HealthTimeout:  *healthTimeout,
 			HealthInterval: *healthInterval,
+			InferenceURL:   *inferenceURL,
+			EvalTimeout:    *evalTimeout,
 			InferenceUnit:  *inferenceUnit,
 			HubPubKeyPath:  *hubPubKey,
 			SiteKeyPath:    *siteKey,

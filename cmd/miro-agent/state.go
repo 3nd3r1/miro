@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/3nd3r1/miro/internal/eval"
 	"github.com/3nd3r1/miro/internal/status"
 )
 
@@ -23,6 +24,7 @@ type PendingRollout struct {
 	Sequence            uint64 `json:"sequence"`
 	TargetSystem        string `json:"target_system"`
 	TargetModelSHA256   string `json:"target_model_sha256,omitempty"`
+	EvalPath            string `json:"eval_path,omitempty"`
 	PreviousSystem      string `json:"previous_system,omitempty"`
 	PreviousGeneration  int    `json:"previous_generation"`
 	PreviousModelSHA256 string `json:"previous_model_sha256,omitempty"`
@@ -36,6 +38,7 @@ type AgentState struct {
 	CurrentSystem       string                `json:"current_system,omitempty"`
 	CurrentGeneration   int                   `json:"current_generation"`
 	CurrentModelSHA256  string                `json:"current_model_sha256,omitempty"`
+	LastEvalResult      *eval.Result          `json:"last_eval_result,omitempty"`
 	PendingRollout      *PendingRollout       `json:"pending_rollout,omitempty"`
 	RolloutEvents       []status.RolloutEvent `json:"rollout_events,omitempty"`
 	AgentLogTail        []string              `json:"agent_log_tail,omitempty"`

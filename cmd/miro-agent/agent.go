@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/3nd3r1/miro/internal/bundle"
+	"github.com/3nd3r1/miro/internal/eval"
 	"github.com/3nd3r1/miro/internal/status"
 )
 
@@ -88,6 +89,8 @@ type Config struct {
 	HealthURL         string
 	HealthTimeout     time.Duration
 	HealthInterval    time.Duration
+	InferenceURL      string
+	EvalTimeout       time.Duration
 	InferenceUnit     string
 	HubPubKeyPath     string
 	SiteKeyPath       string
@@ -98,6 +101,7 @@ type Agent struct {
 	Cfg    Config
 	Runner Runner
 	Health HealthChecker
+	Eval   eval.Runner
 	LogOut io.Writer
 }
 
@@ -305,20 +309,28 @@ func (a *Agent) recoverPendingRollout(ctx context.Context, st *AgentState) (stat
 
 	a.recordLog(st, fmt.Sprintf("recovering unfinished rollout %s (seq=%d)", pr.BundleID, pr.Sequence))
 	health := a.waitForHealth(ctx)
-	if health.Healthy {
-		a.commitPendingRollout(st, pr, "recovered and ")
+	if !health.Healthy {
+		reason := fmt.Sprintf("crash recovery health check failed: %s", health.Message)
+		recoveryHealth := a.rollbackPendingRollout(ctx, st, pr, reason)
 		if err := SaveAgentState(a.Cfg.StatePath, st); err != nil {
-			return health, true, err
+			return recoveryHealth, true, err
 		}
-		return health, true, nil
+		return recoveryHealth, true, nil
 	}
 
-	reason := fmt.Sprintf("crash recovery health check failed: %s", health.Message)
-	recoveryHealth := a.rollbackPendingRollout(ctx, st, pr, reason)
-	if err := SaveAgentState(a.Cfg.StatePath, st); err != nil {
-		return recoveryHealth, true, err
+	if failReason := a.runEvalGate(ctx, st, pr.EvalPath); failReason != "" {
+		recoveryHealth := a.rollbackPendingRollout(ctx, st, pr, "crash recovery "+failReason)
+		if err := SaveAgentState(a.Cfg.StatePath, st); err != nil {
+			return recoveryHealth, true, err
+		}
+		return recoveryHealth, true, nil
 	}
-	return recoveryHealth, true, nil
+
+	a.commitPendingRollout(st, pr, "recovered and ")
+	if err := SaveAgentState(a.Cfg.StatePath, st); err != nil {
+		return health, true, err
+	}
+	return health, true, nil
 }
 
 func (a *Agent) beginPendingRollout(st *AgentState, cand verifiedCandidate, modelSHA string) (*PendingRollout, error) {
@@ -327,12 +339,17 @@ func (a *Agent) beginPendingRollout(st *AgentState, cand verifiedCandidate, mode
 		st.CurrentSystem = prevSys
 		st.CurrentGeneration = prevGen
 	}
+	var evalPath string
+	if cand.manifest.EvalFile != nil {
+		evalPath = filepath.Join(cand.dir, bundle.EvalDir, filepath.FromSlash(cand.manifest.EvalFile.Path))
+	}
 	pr := &PendingRollout{
 		CandidateKey:        filepath.Base(cand.dir),
 		BundleID:            cand.manifest.BundleID,
 		Sequence:            cand.manifest.Sequence,
 		TargetSystem:        cand.manifest.TargetSystem,
 		TargetModelSHA256:   modelSHA,
+		EvalPath:            evalPath,
 		PreviousSystem:      prevSys,
 		PreviousGeneration:  prevGen,
 		PreviousModelSHA256: prevModel,
@@ -495,8 +512,60 @@ func (a *Agent) applyBundle(ctx context.Context, st *AgentState, cand verifiedCa
 		return a.rollbackAfterFailure(ctx, st, pr, fmt.Sprintf("health check failed: %s", health.Message))
 	}
 
+	if failReason := a.runEvalGate(ctx, st, pr.EvalPath); failReason != "" {
+		return a.rollbackAfterFailure(ctx, st, pr, failReason)
+	}
+
 	a.commitPendingRollout(st, pr, "")
 	return &health, nil
+}
+
+func (a *Agent) runEvalGate(ctx context.Context, st *AgentState, evalPath string) string {
+	if strings.TrimSpace(evalPath) == "" {
+		return ""
+	}
+	suite, err := eval.ReadSuite(evalPath)
+	if err != nil {
+		return fmt.Sprintf("eval gate load failed: %v", err)
+	}
+	timeout := a.Cfg.EvalTimeout
+	if timeout <= 0 {
+		timeout = 120 * time.Second
+	}
+	evalCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	res, err := a.evalRunner().Run(evalCtx, a.inferenceURL(), suite)
+	if err != nil {
+		return fmt.Sprintf("eval gate error: %v", err)
+	}
+	st.LastEvalResult = res
+	if !res.Passed {
+		a.recordLog(st, fmt.Sprintf("eval gate failed: suite=%s passed=%d/%d threshold=%.0f%%",
+			res.Suite, res.PassedCases, res.TotalCases, res.PassThreshold*100))
+		return fmt.Sprintf("eval gate failed: suite %s passed %d/%d (%.0f%% < %.0f%%)",
+			res.Suite, res.PassedCases, res.TotalCases, res.PassRate*100, res.PassThreshold*100)
+	}
+	a.recordLog(st, fmt.Sprintf("eval gate passed: suite=%s passed=%d/%d",
+		res.Suite, res.PassedCases, res.TotalCases))
+	return ""
+}
+
+func (a *Agent) inferenceURL() string {
+	if strings.TrimSpace(a.Cfg.InferenceURL) != "" {
+		return a.Cfg.InferenceURL
+	}
+	if base, ok := strings.CutSuffix(strings.TrimSpace(a.Cfg.HealthURL), "/health"); ok {
+		return base
+	}
+	return strings.TrimSpace(a.Cfg.HealthURL)
+}
+
+func (a *Agent) evalRunner() eval.Runner {
+	if a.Eval != nil {
+		return a.Eval
+	}
+	return eval.HTTPRunner{}
 }
 
 func (a *Agent) rollbackAfterFailure(
@@ -626,6 +695,7 @@ func (a *Agent) persistAndReport(st *AgentState, health status.Health, sitePriv 
 		CurrentGeneration:   st.CurrentGeneration,
 		CurrentModelSHA256:  st.CurrentModelSHA256,
 		Health:              health,
+		EvalResult:          st.LastEvalResult,
 		RolloutEvents:       st.RolloutEvents,
 		AgentLogTail:        st.AgentLogTail,
 	}
