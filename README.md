@@ -2,26 +2,32 @@
 
 Apollo-style continuous delivery of LLM inference to air-gapped NixOS sites.
 
-Status: skeleton only. No Go or Nix code exists yet. The full design and milestone plan live in [PROJECT.md](PROJECT.md) and [backlog/docs/doc-1 - Direction.md](backlog/docs/doc-1%20-%20Direction.md).
+Status: milestones `m-0` (skeleton) and `m-1` (unsigned end-to-end loop) are done. Hub export, offline site activation over a dumb directory copy, local llama.cpp inference, and status import all run in NixOS VM tests. Signing and anti-replay (`m-2`) are next. See [PROJECT.md](PROJECT.md) and [backlog/docs/doc-1 - Direction.md](backlog/docs/doc-1%20-%20Direction.md) for the full plan.
 
-## How it will work
+## What works now
 
-A connected hub holds the desired state for a fleet of offline sites and exports signed bundles containing a Nix binary cache, GGUF model weights, and an eval suite. A courier copies each bundle across a one-way gap into a site's inbound directory.
+- `miro build`, `miro export`, `miro import-status`, and `miro status` on the hub.
+- `miro-agent reconcile` triggered by `miro-agent.path` on an offline NixOS site (`site-a`) with no NICs, no DNS, no NTP, and no remote Nix substituters.
+- Content-addressed GGUF weights under `/var/lib/miro/models/<sha256>` outside `/nix/store`, served by `llama-cpp` on `127.0.0.1:8080`.
+- Partial-copy detection by file size and SHA-256 checksum so incomplete transfers are deferred until complete.
+- Two NixOS VM checks in `flake.nix`: `site-a-smoke` (single offline inference VM) and `e2e-loop` (hub VM + air-gapped `site-a` VM with host-driven courier copy).
 
-The offline site agent verifies the ed25519 manifest signature, monotonic sequence number, and file checksums, imports the Nix closure and model weights, activates the new NixOS generation, and runs the eval suite against the local llama.cpp server. If health checks or evals fail, it rolls back to the previous generation. Either way, it writes a signed status bundle for the courier to carry back to the hub.
+## Planned next
 
-## Planned demo
+Signing and anti-replay (`m-2`), rollback on health check failure (`m-3`), deterministic eval gates (`m-4`), multi-site fleet with the `miro serve` dashboard (`m-5`), and the full demo E2E test (`m-6`).
 
-1. Hub exports model v2 for `site-a` and `site-b` (`site-b` gets a failing eval suite).
-2. Courier copies bundles to the offline NixOS VMs.
-3. `site-a` upgrades and passes. `site-b` fails the eval gate and rolls back to v1.
-4. Courier carries status bundles back. `miro serve` shows `site-a` on v2 and `site-b` rolled back to v1 with the reason.
-5. Replaying an old bundle to `site-a` is rejected.
-
-## Development
+## Development and testing
 
 ```sh
-nix-shell
+nix-shell --run "make check"                   # golangci-lint + Go unit tests
+nix build .#checks.x86_64-linux.site-a-smoke -L # offline site inference VM test
+nix build .#checks.x86_64-linux.e2e-loop -L     # hub + air-gapped site courier loop test
+nix flake check                                 # run all flake checks
+```
+
+Task board inside `nix-shell`:
+
+```sh
 backlog board
 ```
 

@@ -3,6 +3,7 @@ id: doc-1
 title: Direction
 type: other
 created_date: '2026-11-25T11:50:00Z'
+updated_date: '2026-11-30T08:44:00Z'
 ---
 Owned by the user. Agents read it and do not edit it.
 
@@ -12,9 +13,9 @@ Show Apollo-style continuous delivery of LLM inference to air-gapped NixOS sites
 
 Keep it small and readable. Prefer working end-to-end loops over production extras.
 
-## Where we are (2026-11-25)
+## Where we are (2026-11-30)
 
-Repo skeleton only. `PROJECT.md`, `README.md`, `AGENTS.md`, `shell.nix`, and Backlog.md are set up. No Go or Nix code exists yet.
+Milestones `m-0` (Skeleton) and `m-1` (One full loop) are done. `miro` and `miro-agent` build as static Nix packages, `site-a` runs air-gapped with `llama-cpp`, and the unsigned hub-to-site-to-hub courier loop passes in `nix flake check` (`site-a-smoke` and `e2e-loop`). Tasks for `m-2` (Signing and anti-replay) are planned next.
 
 ## Milestones, in order
 
@@ -30,5 +31,3 @@ Repo skeleton only. `PROJECT.md`, `README.md`, `AGENTS.md`, `shell.nix`, and Bac
 ## Parked
 
 See the parked v2 list in `PROJECT.md` (closure deltas, weight chunking, release channels, SBOMs, GPU sites, k3s variant, telemetry redaction). Do not build these unless asked.
-
-

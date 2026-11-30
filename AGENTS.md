@@ -4,8 +4,6 @@ Apollo-style continuous delivery of LLM inference to air-gapped NixOS sites. Rea
 
 ## Layout
 
-No application code exists yet. Planned layout (starts in Milestone 1):
-
 - `cmd/miro/`: hub CLI (`build`, `export`, `import-status`, `status`, `serve`).
 - `cmd/miro-agent/`: offline site agent triggered by a systemd path unit.
 - `internal/bundle/`: manifest schema, ed25519 signing, verification, checksums.
@@ -39,6 +37,7 @@ No application code exists yet. Planned layout (starts in Milestone 1):
 - Agents own the tasks: create, split, update, and close them without asking. Work the current milestone and build only what it needs.
 - When starting a task, set its assignee to the agent doing the work (`@codex`, `@opencode`, `@claude`, or `@agy`).
 - Keep docs short and honest about what is real vs simulated.
+- Write milestone reviews as Backlog documents under `reviews` (`backlog doc create "<title>" -p reviews -t guide`) rather than outside the repo.
 - Commits: `feat:`, `fix:`, `chore:`, `docs:`, `build:`, `test:`, optional scope like `feat(bundle):`. Short lowercase subject, no body, no co-authors or trailers. One logical change per commit.
 
 <!-- BACKLOG.MD GUIDELINES START -->
