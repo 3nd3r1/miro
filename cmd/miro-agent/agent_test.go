@@ -550,3 +550,289 @@ func TestAgentCLIReconcileFlatInbound(t *testing.T) {
 		t.Fatalf("unexpected flat status: %+v", sb)
 	}
 }
+
+func TestAgentPersistsPendingRolloutBeforeActivationAndFallsBackToCurrentSystem(t *testing.T) {
+	tmp := t.TempDir()
+	keys := generateAgentTestKeys(t, tmp)
+	inboundDir := filepath.Join(tmp, "inbound")
+	statusOutDir := filepath.Join(tmp, "status-out")
+	statePath := filepath.Join(tmp, "agent-state.json")
+	modelsDir := filepath.Join(tmp, "models")
+	profileDir := filepath.Join(tmp, "profiles")
+	if err := os.MkdirAll(profileDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	sysV1 := filepath.Join(tmp, "nix-store-sys-v1")
+	sysV2 := filepath.Join(tmp, "nix-store-sys-v2")
+	if err := os.MkdirAll(sysV1, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	currentSystemLink := filepath.Join(tmp, "run-current-system")
+	if err := os.Symlink(sysV1, currentSystemLink); err != nil {
+		t.Fatal(err)
+	}
+
+	modelSum := writeTestBundle(
+		t,
+		filepath.Join(inboundDir, "site-a-seq-1"),
+		"site-a",
+		1,
+		sysV2,
+		[]byte("model-v2"),
+		keys.hubPriv,
+	)
+
+	var persistedBeforeActivation *PendingRollout
+	runner := &fakeRunner{
+		fn: func(name string, _ []string) (string, error) {
+			if name == "nix-env" {
+				st, err := LoadAgentState(statePath, "site-a")
+				if err != nil {
+					return "", err
+				}
+				persistedBeforeActivation = st.PendingRollout
+				setupProfileSymlink(t, profileDir, sysV2, 1)
+			}
+			return "", nil
+		},
+	}
+
+	agent := &Agent{
+		Cfg: Config{
+			SiteID:            "site-a",
+			InboundDir:        inboundDir,
+			StatusOutDir:      statusOutDir,
+			StatePath:         statePath,
+			ModelsDir:         modelsDir,
+			SystemProfile:     filepath.Join(profileDir, "system"),
+			CurrentSystemLink: currentSystemLink,
+			HealthURL:         "http://127.0.0.1:8080/health",
+			HealthTimeout:     100 * time.Millisecond,
+			HealthInterval:    5 * time.Millisecond,
+			HubPubKeyPath:     keys.hubPubPath,
+			SiteKeyPath:       keys.siteKeyPath,
+		},
+		Runner: runner,
+		Health: &fakeHealth{},
+	}
+
+	if err := agent.Reconcile(context.Background()); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if persistedBeforeActivation == nil {
+		t.Fatalf("expected PendingRollout to be persisted to disk before activation")
+	}
+	if persistedBeforeActivation.PreviousSystem != sysV1 ||
+		persistedBeforeActivation.PreviousGeneration != 0 ||
+		persistedBeforeActivation.TargetSystem != sysV2 ||
+		persistedBeforeActivation.Sequence != 1 ||
+		persistedBeforeActivation.BundleID != "site-a-seq-1" ||
+		persistedBeforeActivation.TargetModelSHA256 != modelSum {
+		t.Fatalf("unexpected persisted PendingRollout: %+v", persistedBeforeActivation)
+	}
+
+	afterSt, err := LoadAgentState(statePath, "site-a")
+	if err != nil {
+		t.Fatalf("LoadAgentState after: %v", err)
+	}
+	if afterSt.PendingRollout != nil {
+		t.Fatalf("expected PendingRollout to be cleared after commit, got %+v", afterSt.PendingRollout)
+	}
+}
+
+func TestAgentCrashRecoveryCommitsHealthyPendingRollout(t *testing.T) {
+	tmp := t.TempDir()
+	keys := generateAgentTestKeys(t, tmp)
+	inboundDir := filepath.Join(tmp, "inbound")
+	statusOutDir := filepath.Join(tmp, "status-out")
+	statePath := filepath.Join(tmp, "agent-state.json")
+	profileDir := filepath.Join(tmp, "profiles")
+	if err := os.MkdirAll(profileDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	sysV1 := filepath.Join(tmp, "nix-store-sys-v1")
+	sysV2 := filepath.Join(tmp, "nix-store-sys-v2")
+	setupProfileSymlink(t, profileDir, sysV2, 2)
+
+	preState := &AgentState{
+		SiteID:              "site-a",
+		LastAppliedSequence: 1,
+		CurrentSystem:       sysV1,
+		CurrentGeneration:   1,
+		CurrentModelSHA256:  "model-v1-sha",
+		PendingRollout: &PendingRollout{
+			CandidateKey:        "site-a-seq-2",
+			BundleID:            "site-a-seq-2",
+			Sequence:            2,
+			TargetSystem:        sysV2,
+			TargetModelSHA256:   "model-v2-sha",
+			PreviousSystem:      sysV1,
+			PreviousGeneration:  1,
+			PreviousModelSHA256: "model-v1-sha",
+		},
+	}
+	if err := SaveAgentState(statePath, preState); err != nil {
+		t.Fatal(err)
+	}
+
+	runner := &fakeRunner{}
+	agent := &Agent{
+		Cfg: Config{
+			SiteID:         "site-a",
+			InboundDir:     inboundDir,
+			StatusOutDir:   statusOutDir,
+			StatePath:      statePath,
+			ModelsDir:      filepath.Join(tmp, "models"),
+			SystemProfile:  filepath.Join(profileDir, "system"),
+			HealthURL:      "http://127.0.0.1:8080/health",
+			HealthTimeout:  100 * time.Millisecond,
+			HealthInterval: 5 * time.Millisecond,
+			HubPubKeyPath:  keys.hubPubPath,
+			SiteKeyPath:    keys.siteKeyPath,
+		},
+		Runner: runner,
+		Health: &fakeHealth{},
+	}
+
+	if err := agent.Reconcile(context.Background()); err != nil {
+		t.Fatalf("Reconcile recovery commit: %v", err)
+	}
+	if len(runner.calls) != 0 {
+		t.Fatalf("expected no activation commands on healthy crash recovery, got %v", runner.calls)
+	}
+
+	st, err := LoadAgentState(statePath, "site-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.PendingRollout != nil || st.LastAppliedSequence != 2 || st.CurrentSystem != sysV2 ||
+		st.CurrentGeneration != 2 || st.CurrentModelSHA256 != "model-v2-sha" {
+		t.Fatalf("unexpected state after crash recovery commit: %+v", st)
+	}
+
+	sb, err := status.ReadVerifiedDir(statusOutDir, keys.sitePub)
+	if err != nil {
+		t.Fatalf("status.ReadVerifiedDir: %v", err)
+	}
+	if sb.LastAppliedSequence != 2 || !sb.Health.Healthy ||
+		len(sb.RolloutEvents) != 1 || sb.RolloutEvents[0].Outcome != "applied" {
+		t.Fatalf("unexpected status after crash recovery commit: %+v", sb)
+	}
+}
+
+func TestAgentCrashRecoveryRollsBackUnhealthyPendingRollout(t *testing.T) {
+	tmp := t.TempDir()
+	keys := generateAgentTestKeys(t, tmp)
+	inboundDir := filepath.Join(tmp, "inbound")
+	statusOutDir := filepath.Join(tmp, "status-out")
+	statePath := filepath.Join(tmp, "agent-state.json")
+	profileDir := filepath.Join(tmp, "profiles")
+	if err := os.MkdirAll(profileDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	sysV1 := filepath.Join(tmp, "nix-store-sys-v1")
+	sysV2 := filepath.Join(tmp, "nix-store-sys-v2")
+	setupProfileSymlink(t, profileDir, sysV2, 2)
+	writeTestBundle(t, filepath.Join(inboundDir, "site-a-seq-2"), "site-a", 2, sysV2, []byte("model-v2"), keys.hubPriv)
+
+	preState := &AgentState{
+		SiteID:              "site-a",
+		LastAppliedSequence: 1,
+		CurrentSystem:       sysV1,
+		CurrentGeneration:   1,
+		CurrentModelSHA256:  "model-v1-sha",
+		PendingRollout: &PendingRollout{
+			CandidateKey:        "site-a-seq-2",
+			BundleID:            "site-a-seq-2",
+			Sequence:            2,
+			TargetSystem:        sysV2,
+			TargetModelSHA256:   "model-v2-sha",
+			PreviousSystem:      sysV1,
+			PreviousGeneration:  1,
+			PreviousModelSHA256: "model-v1-sha",
+		},
+	}
+	if err := SaveAgentState(statePath, preState); err != nil {
+		t.Fatal(err)
+	}
+
+	rolledBack := false
+	runner := &fakeRunner{
+		fn: func(name string, args []string) (string, error) {
+			if name == "nix-env" && slices.Contains(args, sysV1) {
+				setupProfileSymlink(t, profileDir, sysV1, 3)
+				rolledBack = true
+			}
+			return "", nil
+		},
+	}
+	health := &funcHealth{
+		fn: func() error {
+			if !rolledBack {
+				return errors.New("broken v2 inference")
+			}
+			return nil
+		},
+	}
+
+	agent := &Agent{
+		Cfg: Config{
+			SiteID:         "site-a",
+			InboundDir:     inboundDir,
+			StatusOutDir:   statusOutDir,
+			StatePath:      statePath,
+			ModelsDir:      filepath.Join(tmp, "models"),
+			SystemProfile:  filepath.Join(profileDir, "system"),
+			HealthURL:      "http://127.0.0.1:8080/health",
+			HealthTimeout:  30 * time.Millisecond,
+			HealthInterval: 5 * time.Millisecond,
+			InferenceUnit:  "llama-cpp.service",
+			HubPubKeyPath:  keys.hubPubPath,
+			SiteKeyPath:    keys.siteKeyPath,
+		},
+		Runner: runner,
+		Health: health,
+	}
+
+	if err := agent.Reconcile(context.Background()); err != nil {
+		t.Fatalf("Reconcile recovery rollback: %v", err)
+	}
+	if !rolledBack {
+		t.Fatalf("expected rollback to activate previous system %s, calls=%v", sysV1, runner.calls)
+	}
+	if len(runner.calls) != 3 {
+		t.Fatalf("expected 3 rollback commands (nix-env, switch, systemctl) and no re-apply, got %v", runner.calls)
+	}
+
+	st, err := LoadAgentState(statePath, "site-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.PendingRollout != nil || st.LastAppliedSequence != 1 || st.CurrentSystem != sysV1 ||
+		st.CurrentModelSHA256 != "model-v1-sha" {
+		t.Fatalf("unexpected state after crash recovery rollback: %+v", st)
+	}
+
+	sb, err := status.ReadVerifiedDir(statusOutDir, keys.sitePub)
+	if err != nil {
+		t.Fatalf("status.ReadVerifiedDir: %v", err)
+	}
+	if sb.LastAppliedSequence != 1 || sb.CurrentSystem != sysV1 || !sb.Health.Healthy {
+		t.Fatalf("unexpected status after crash recovery rollback: %+v", sb)
+	}
+	if len(sb.RolloutEvents) != 1 || sb.RolloutEvents[0].Outcome != "rolled_back" ||
+		!strings.Contains(sb.RolloutEvents[0].Reason, "crash recovery health check failed") {
+		t.Fatalf("unexpected rollout events: %+v", sb.RolloutEvents)
+	}
+}
+
+type funcHealth struct {
+	fn func() error
+}
+
+func (f *funcHealth) Check(_ context.Context, _ string) error {
+	return f.fn()
+}

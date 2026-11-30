@@ -78,18 +78,19 @@ func (c HTTPHealthChecker) Check(ctx context.Context, url string) error {
 
 // Config configures an offline site agent reconciliation run.
 type Config struct {
-	SiteID         string
-	InboundDir     string
-	StatusOutDir   string
-	StatePath      string
-	ModelsDir      string
-	SystemProfile  string
-	HealthURL      string
-	HealthTimeout  time.Duration
-	HealthInterval time.Duration
-	InferenceUnit  string
-	HubPubKeyPath  string
-	SiteKeyPath    string
+	SiteID            string
+	InboundDir        string
+	StatusOutDir      string
+	StatePath         string
+	ModelsDir         string
+	SystemProfile     string
+	CurrentSystemLink string
+	HealthURL         string
+	HealthTimeout     time.Duration
+	HealthInterval    time.Duration
+	InferenceUnit     string
+	HubPubKeyPath     string
+	SiteKeyPath       string
 }
 
 // Agent reconciles inbound air-gapped bundles on an offline site.
@@ -105,9 +106,9 @@ type verifiedCandidate struct {
 	manifest *bundle.Manifest
 }
 
-// Reconcile scans InboundDir, ignores incomplete bundles, verifies hub signatures,
-// rejects bad or replayed bundles, applies valid unapplied bundles in sequence order,
-// checks health, and writes a signed status bundle.
+// Reconcile recovers any unfinished rollout, scans InboundDir, ignores incomplete bundles,
+// verifies hub signatures, rejects bad or replayed bundles, applies valid unapplied bundles
+// in sequence order, checks health, and writes a signed status bundle.
 func (a *Agent) Reconcile(ctx context.Context) error {
 	hubPub, sitePriv, err := a.loadConfigKeys()
 	if err != nil {
@@ -119,17 +120,22 @@ func (a *Agent) Reconcile(ctx context.Context) error {
 		return err
 	}
 
+	recoveredHealth, recovered, err := a.recoverPendingRollout(ctx, st)
+	if err != nil {
+		return err
+	}
+
 	candidates, err := discoverCandidates(a.Cfg.InboundDir)
 	if err != nil {
 		return err
 	}
 	pruned := pruneRemovedCandidates(st, candidates)
 
-	valid, stateChanged := a.classifyCandidates(st, candidates, hubPub)
+	valid, classifiedChanged := a.classifyCandidates(st, candidates, hubPub)
 	sortCandidates(valid)
 
-	appliedOrRejected, applyErr := a.processCandidates(ctx, st, valid)
-	stateChanged = stateChanged || appliedOrRejected
+	processedChanged, applyErr := a.processCandidates(ctx, st, valid)
+	stateChanged := recovered || classifiedChanged || processedChanged
 
 	if !stateChanged {
 		if pruned {
@@ -138,7 +144,10 @@ func (a *Agent) Reconcile(ctx context.Context) error {
 		return nil
 	}
 
-	health := a.waitForHealth(ctx)
+	health := recoveredHealth
+	if !recovered || processedChanged || classifiedChanged {
+		health = a.waitForHealth(ctx)
+	}
 	if err := a.persistAndReport(st, health, sitePriv); err != nil {
 		return err
 	}
@@ -185,16 +194,12 @@ func pruneRemovedCandidates(st *AgentState, dirs []string) bool {
 		present[filepath.Base(d)] = struct{}{}
 	}
 	pruned := false
-	for key := range st.ActiveApplied {
-		if _, ok := present[key]; !ok {
-			delete(st.ActiveApplied, key)
-			pruned = true
-		}
-	}
-	for key := range st.ReportedRejections {
-		if _, ok := present[key]; !ok {
-			delete(st.ReportedRejections, key)
-			pruned = true
+	for _, tracked := range []map[string]string{st.ActiveApplied, st.ReportedRejections, st.FailedBundles} {
+		for key := range tracked {
+			if _, ok := present[key]; !ok {
+				delete(tracked, key)
+				pruned = true
+			}
 		}
 	}
 	return pruned
@@ -215,13 +220,14 @@ func (a *Agent) processCandidates(ctx context.Context, st *AgentState, valid []v
 			}
 			continue
 		}
+		if st.FailedBundles[key] == cand.manifest.BundleID {
+			continue
+		}
 
 		changed = true
 		if err := a.applyBundle(ctx, st, cand); err != nil {
 			return true, err
 		}
-		st.ActiveApplied[key] = cand.manifest.BundleID
-		delete(st.ReportedRejections, key)
 		if err := SaveAgentState(a.Cfg.StatePath, st); err != nil {
 			return true, err
 		}
@@ -281,6 +287,171 @@ func (a *Agent) recordRejection(st *AgentState, dir string, verified *bundle.Man
 	return true
 }
 
+func (a *Agent) recoverPendingRollout(ctx context.Context, st *AgentState) (status.Health, bool, error) {
+	pr := st.PendingRollout
+	if pr == nil {
+		return status.Health{}, false, nil
+	}
+
+	a.recordLog(st, fmt.Sprintf("recovering unfinished rollout %s (seq=%d)", pr.BundleID, pr.Sequence))
+	health := a.waitForHealth(ctx)
+	if health.Healthy {
+		a.commitPendingRollout(st, pr, "recovered and ")
+		if err := SaveAgentState(a.Cfg.StatePath, st); err != nil {
+			return health, true, err
+		}
+		return health, true, nil
+	}
+
+	reason := fmt.Sprintf("crash recovery health check failed: %s", health.Message)
+	recoveryHealth := a.rollbackPendingRollout(ctx, st, pr, reason)
+	if err := SaveAgentState(a.Cfg.StatePath, st); err != nil {
+		return recoveryHealth, true, err
+	}
+	return recoveryHealth, true, nil
+}
+
+func (a *Agent) beginPendingRollout(st *AgentState, cand verifiedCandidate, modelSHA string) (*PendingRollout, error) {
+	prevSys, prevGen, prevModel := a.capturePreviousKnownGood(st)
+	if st.CurrentSystem == "" && prevSys != "" {
+		st.CurrentSystem = prevSys
+		st.CurrentGeneration = prevGen
+	}
+	pr := &PendingRollout{
+		CandidateKey:        filepath.Base(cand.dir),
+		BundleID:            cand.manifest.BundleID,
+		Sequence:            cand.manifest.Sequence,
+		TargetSystem:        cand.manifest.TargetSystem,
+		TargetModelSHA256:   modelSHA,
+		PreviousSystem:      prevSys,
+		PreviousGeneration:  prevGen,
+		PreviousModelSHA256: prevModel,
+	}
+	st.PendingRollout = pr
+	if err := SaveAgentState(a.Cfg.StatePath, st); err != nil {
+		return nil, err
+	}
+	return pr, nil
+}
+
+func (a *Agent) commitPendingRollout(st *AgentState, pr *PendingRollout, logPrefix string) {
+	curSys, curGen := inspectSystemProfile(a.Cfg.SystemProfile, pr.TargetSystem)
+	st.LastAppliedSequence = pr.Sequence
+	st.CurrentSystem = curSys
+	st.CurrentGeneration = curGen
+	if pr.TargetModelSHA256 != "" {
+		st.CurrentModelSHA256 = pr.TargetModelSHA256
+	}
+	if pr.CandidateKey != "" {
+		st.ActiveApplied[pr.CandidateKey] = pr.BundleID
+		delete(st.ReportedRejections, pr.CandidateKey)
+		delete(st.FailedBundles, pr.CandidateKey)
+	}
+	st.PendingRollout = nil
+	a.recordLog(st, fmt.Sprintf("%sapplied bundle %s (gen=%d)", logPrefix, pr.BundleID, curGen))
+	st.appendEvent(status.RolloutEvent{
+		Sequence:     pr.Sequence,
+		BundleID:     pr.BundleID,
+		TargetSystem: pr.TargetSystem,
+		ModelSHA256:  pr.TargetModelSHA256,
+		Outcome:      "applied",
+	})
+}
+
+func (a *Agent) rollbackPendingRollout(
+	ctx context.Context,
+	st *AgentState,
+	pr *PendingRollout,
+	failureReason string,
+) status.Health {
+	a.recordLog(st, fmt.Sprintf("rolling back bundle %s (seq=%d): %s", pr.BundleID, pr.Sequence, failureReason))
+	if pr.CandidateKey != "" {
+		st.FailedBundles[pr.CandidateKey] = pr.BundleID
+	}
+	st.PendingRollout = nil
+
+	if strings.TrimSpace(pr.PreviousSystem) == "" {
+		reason := failureReason + "; no previous system recorded for rollback"
+		a.recordRollbackEvent(st, pr, "rollback_failed", reason)
+		return status.Health{Healthy: false, Message: "rollback failed: no previous system recorded"}
+	}
+
+	if err := a.activateSystem(ctx, pr.PreviousSystem); err != nil {
+		reason := fmt.Sprintf("%s; rollback activation failed: %v", failureReason, err)
+		a.recordRollbackEvent(st, pr, "rollback_failed", reason)
+		return status.Health{Healthy: false, Message: fmt.Sprintf("rollback activation failed: %v", err)}
+	}
+
+	curSys, curGen := inspectSystemProfile(a.Cfg.SystemProfile, pr.PreviousSystem)
+	if curGen == 0 {
+		curGen = pr.PreviousGeneration
+	}
+	st.CurrentSystem = curSys
+	st.CurrentGeneration = curGen
+	st.CurrentModelSHA256 = pr.PreviousModelSHA256
+
+	recoveryHealth := a.waitForHealth(ctx)
+	if !recoveryHealth.Healthy {
+		reason := fmt.Sprintf("%s; rollback health check failed: %s", failureReason, recoveryHealth.Message)
+		a.recordRollbackEvent(st, pr, "rollback_failed", reason)
+		return recoveryHealth
+	}
+
+	a.recordLog(st, fmt.Sprintf("rolled back bundle %s to %s (gen=%d)", pr.BundleID, curSys, curGen))
+	a.recordRollbackEvent(st, pr, "rolled_back", failureReason)
+	return recoveryHealth
+}
+
+func (a *Agent) recordRollbackEvent(st *AgentState, pr *PendingRollout, outcome, reason string) {
+	if outcome == "rollback_failed" {
+		a.recordLog(st, fmt.Sprintf("rollback failed for bundle %s: %s", pr.BundleID, reason))
+	}
+	st.appendEvent(status.RolloutEvent{
+		Sequence:     pr.Sequence,
+		BundleID:     pr.BundleID,
+		TargetSystem: pr.TargetSystem,
+		ModelSHA256:  pr.TargetModelSHA256,
+		Outcome:      outcome,
+		Reason:       reason,
+	})
+}
+
+func (a *Agent) capturePreviousKnownGood(st *AgentState) (string, int, string) {
+	if st.CurrentSystem != "" {
+		return st.CurrentSystem, st.CurrentGeneration, st.CurrentModelSHA256
+	}
+	curSys, curGen := a.inspectActiveSystem()
+	return curSys, curGen, st.CurrentModelSHA256
+}
+
+func (a *Agent) inspectActiveSystem() (string, int) {
+	curSys, curGen := inspectSystemProfile(a.Cfg.SystemProfile, "")
+	if curSys != "" {
+		return curSys, curGen
+	}
+	return resolveSymlinkPath(a.currentSystemLink()), curGen
+}
+
+func (a *Agent) currentSystemLink() string {
+	if strings.TrimSpace(a.Cfg.CurrentSystemLink) != "" {
+		return a.Cfg.CurrentSystemLink
+	}
+	return "/run/current-system"
+}
+
+func resolveSymlinkPath(path string) string {
+	if strings.TrimSpace(path) == "" {
+		return ""
+	}
+	if resolved, err := filepath.EvalSymlinks(path); err == nil && resolved != "" {
+		return resolved
+	}
+	if target, err := os.Readlink(path); err == nil && target != "" {
+		return target
+	}
+	return ""
+}
+
 func (a *Agent) applyBundle(ctx context.Context, st *AgentState, cand verifiedCandidate) error {
 	m := cand.manifest
 	a.recordLog(st, fmt.Sprintf("applying bundle %s (seq=%d system=%s)", m.BundleID, m.Sequence, m.TargetSystem))
@@ -296,26 +467,19 @@ func (a *Agent) applyBundle(ctx context.Context, st *AgentState, cand verifiedCa
 		return err
 	}
 
+	pr, err := a.beginPendingRollout(st, cand, modelSHA)
+	if err != nil {
+		a.recordFailure(st, m, modelSHA, fmt.Sprintf("persist pending rollout: %v", err))
+		return err
+	}
+
 	if err := a.activateSystem(ctx, m.TargetSystem); err != nil {
+		st.PendingRollout = nil
 		a.recordFailure(st, m, modelSHA, fmt.Sprintf("activate system: %v", err))
 		return err
 	}
 
-	curSys, curGen := inspectSystemProfile(a.Cfg.SystemProfile, m.TargetSystem)
-	st.LastAppliedSequence = m.Sequence
-	st.CurrentSystem = curSys
-	st.CurrentGeneration = curGen
-	if modelSHA != "" {
-		st.CurrentModelSHA256 = modelSHA
-	}
-	a.recordLog(st, fmt.Sprintf("applied bundle %s (gen=%d)", m.BundleID, curGen))
-	st.appendEvent(status.RolloutEvent{
-		Sequence:     m.Sequence,
-		BundleID:     m.BundleID,
-		TargetSystem: m.TargetSystem,
-		ModelSHA256:  modelSHA,
-		Outcome:      "applied",
-	})
+	a.commitPendingRollout(st, pr, "")
 	return nil
 }
 
@@ -419,7 +583,7 @@ func (a *Agent) waitForHealth(ctx context.Context) status.Health {
 
 func (a *Agent) persistAndReport(st *AgentState, health status.Health, sitePriv ed25519.PrivateKey) error {
 	if st.CurrentSystem == "" {
-		curSys, curGen := inspectSystemProfile(a.Cfg.SystemProfile, "")
+		curSys, curGen := a.inspectActiveSystem()
 		st.CurrentSystem = curSys
 		st.CurrentGeneration = curGen
 	}
