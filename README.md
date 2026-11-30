@@ -2,21 +2,22 @@
 
 Apollo-style continuous delivery of LLM inference to air-gapped NixOS sites.
 
-Status: milestones `m-0` (skeleton), `m-1` (one full loop), and `m-2` (signing and anti-replay) are done. Signed hub exports, `require-sigs = true` offline activation, monotonic sequence anti-replay, local llama.cpp inference, and signed status import all pass in NixOS VM tests. Rollback on health check failure (`m-3`) is next. See [PROJECT.md](PROJECT.md) and [backlog/docs/doc-1 - Direction.md](backlog/docs/doc-1%20-%20Direction.md) for the full plan.
+Status: milestones `m-0` (skeleton), `m-1` (one full loop), `m-2` (signing and anti-replay), and `m-3` (rollback) are done. Signed hub exports, `require-sigs = true` offline activation, monotonic sequence anti-replay, local llama.cpp inference, health-check-gated commit with automatic rollback, and signed status import all pass in NixOS VM tests. Deterministic eval gates (`m-4`) are next. See [PROJECT.md](PROJECT.md) and [backlog/docs/doc-1 - Direction.md](backlog/docs/doc-1%20-%20Direction.md) for the full plan.
 
 ## What works now
 
-- `miro build`, `miro export` (signing Nix binary cache closures and `manifest.sig`), `miro import-status` (verifying `status.sig`), and `miro status` on the hub.
+- `miro build`, `miro export` (signing Nix binary cache closures and `manifest.sig`), `miro import-status` (verifying `status.sig` and clearing terminal pending bundles), and `miro status` (showing desired vs actual state and rollback reasons) on the hub.
 - `miro-agent reconcile` triggered by `miro-agent.path` on an offline NixOS site (`site-a`) with no NICs, no DNS, no NTP, empty Nix substituters, `require-sigs = true`, and hub-only `trusted-public-keys`.
+- Persisted pre-activation rollout state with crash recovery, health-check-gated commits, automatic rollback to the previous known-good NixOS generation on activation or health failure, and no-flap reruns.
 - Bidirectional stdlib ed25519 signing and verification (`manifest.sig` and `status.sig`) plus monotonic sequence anti-replay with idempotent handling for already-applied bundles.
 - Dev-only keypairs under `keys/dev/` (clearly marked insecure for local dev and VM tests).
 - Content-addressed GGUF weights under `/var/lib/miro/models/<sha256>` outside `/nix/store`, served by `llama-cpp` on `127.0.0.1:8080`.
 - Partial-copy detection by file size and SHA-256 checksum so incomplete transfers are deferred until complete.
-- Two NixOS VM checks in `flake.nix`: `site-a-smoke` (single offline inference VM) and `e2e-loop` (hub VM + air-gapped `site-a` VM verifying signed delivery, tampered manifest rejection, replayed sequence rejection, and hub rejection of tampered status).
+- Two NixOS VM checks in `flake.nix`: `site-a-smoke` (single offline inference VM) and `e2e-loop` (hub VM + air-gapped `site-a` VM verifying signed delivery, tampered manifest rejection, replayed sequence rejection, hub rejection of tampered status, and health-check failure with automatic rollback to v2).
 
 ## Planned next
 
-Rollback on health check failure (`m-3`), deterministic eval gates (`m-4`), multi-site fleet with the `miro serve` dashboard (`m-5`), and the full demo E2E test (`m-6`).
+Deterministic eval gates (`m-4`), multi-site fleet with the `miro serve` dashboard (`m-5`), full demo E2E test (`m-6`), and docs (`m-7`).
 
 ## Development and testing
 
