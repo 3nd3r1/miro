@@ -27,6 +27,8 @@ let
       curl
       jq
     ];
+
+    miro.agent.healthTimeout = pkgs.lib.mkForce "25s";
   };
 in
 pkgs.testers.runNixOSTest {
@@ -46,6 +48,14 @@ pkgs.testers.runNixOSTest {
       miro.inference.extraSettings.ctx-size = pkgs.lib.mkForce 1024;
     };
 
+    # Broken generation whose llama-cpp references a missing model file so
+    # ConditionPathExists prevents inference startup and health checks time out.
+    site_a_v3_broken = {
+      imports = [ siteABase ];
+      environment.etc."miro-release".text = "v3-broken\n";
+      miro.inference.modelSha256 = pkgs.lib.mkForce "0000000000000000000000000000000000000000000000000000000000000000";
+    };
+
     hub =
       { nodes, ... }:
       {
@@ -57,6 +67,7 @@ pkgs.testers.runNixOSTest {
           writableStoreUseTmpfs = false;
           additionalPaths = [
             nodes.site_a_v2.system.build.toplevel
+            nodes.site_a_v3_broken.system.build.toplevel
             model.file
             devKeys
           ];
@@ -80,6 +91,7 @@ pkgs.testers.runNixOSTest {
     { nodes, ... }:
     let
       siteAV2Path = "${nodes.site_a_v2.system.build.toplevel}";
+      siteAV3BrokenPath = "${nodes.site_a_v3_broken.system.build.toplevel}";
     in
     ''
       import datetime
@@ -89,6 +101,7 @@ pkgs.testers.runNixOSTest {
       from pathlib import Path
 
       site_a_v2 = "${siteAV2Path}"
+      site_a_v3_broken = "${siteAV3BrokenPath}"
       model_file = "${model.file}"
       model_name = "${model.name}"
       model_sha256 = "${model.sha256}"
@@ -282,5 +295,79 @@ pkgs.testers.runNixOSTest {
       actual_after_tamper = after_tamper["sites"]["site-a"]["actual"]
       assert actual_after_tamper["last_applied_sequence"] == 1, actual_after_tamper
       assert actual_after_tamper["health"]["message"] == "ok", actual_after_tamper
+
+      # 12. Hub exports signed seq=2 targeting broken v3; courier delivers it to site-a.
+      hub.succeed(
+        f"miro export --state {hub_state} --system {site_a_v3_broken} "
+        f"--hub-key {hub_key} --nix-key {nix_key} "
+        f"site-a /var/lib/miro-hub/outbound/site-a-seq-0002"
+      )
+      hub.copy_from_machine("/var/lib/miro-hub/outbound/site-a-seq-0002", "courier/outbound-2")
+      bundle2_host_dir = out_root / "courier" / "outbound-2" / "site-a-seq-0002"
+      assert (bundle2_host_dir / "manifest.json").is_file()
+      assert (bundle2_host_dir / "manifest.sig").is_file()
+
+      site_a.copy_from_host(str(bundle2_host_dir), "/var/lib/miro/transfer/.seq2-staging")
+      site_a.succeed("mv /var/lib/miro/transfer/.seq2-staging /var/lib/miro/transfer/inbound/site-a-seq-0002")
+      shutil.rmtree(out_root / "courier" / "outbound-2")
+
+      # 13. Wait for miro-agent to observe broken v3 health failure, roll back to v2, and emit signed status.
+      site_a.wait_until_succeeds(
+        "test \"$(jq '.rollout_events | length' /var/lib/miro/transfer/status-out/status.json)\" -eq 4",
+        timeout=datetime.timedelta(seconds=180),
+      )
+      site_a.wait_until_succeeds(
+        "test \"$(systemctl show -p ActiveState --value miro-agent.service)\" = inactive",
+        timeout=datetime.timedelta(seconds=60),
+      )
+      assert site_a.succeed("cat /etc/miro-release").strip() == "v2"
+      assert site_a.succeed("readlink -f /run/current-system").strip() == site_a_v2
+      site_a.wait_for_open_port(8080)
+      site_a.wait_until_succeeds("curl -fsS http://127.0.0.1:8080/health")
+      rb_resp = site_a.succeed(
+        f"curl -fsS -H 'Content-Type: application/json' -d '{payload}' http://127.0.0.1:8080/v1/chat/completions"
+      )
+      rb_completion = json.loads(rb_resp)["choices"][0]["message"]["content"].strip()
+      assert len(rb_completion) > 0, f"expected non-empty completion after rollback, got {rb_resp}"
+
+      # 14. Re-triggering miro-agent.service while broken seq=2 stays in inbound/ must not flap.
+      site_a.succeed("systemctl start miro-agent.service")
+      site_a.wait_until_succeeds(
+        "test \"$(systemctl show -p ActiveState --value miro-agent.service)\" = inactive",
+        timeout=datetime.timedelta(seconds=30),
+      )
+      assert site_a.succeed("cat /etc/miro-release").strip() == "v2"
+      assert site_a.succeed("readlink -f /run/current-system").strip() == site_a_v2
+      event_count = int(site_a.succeed("jq '.rollout_events | length' /var/lib/miro/transfer/status-out/status.json").strip())
+      assert event_count == 4, f"expected no-flap rerun to keep 4 rollout events, got {event_count}"
+
+      # 15. Courier returns rollback status to hub; verify hub clears pending and displays rollback reason.
+      site_a.copy_from_machine("/var/lib/miro/transfer/status-out", "courier/status-3")
+      status3_host_dir = out_root / "courier" / "status-3" / "status-out"
+      hub.copy_from_host(str(status3_host_dir), "/var/lib/miro-hub/status-in/site-a-3")
+      hub.succeed(
+        f"miro import-status --state {hub_state} --site-keys-dir {dev_keys} /var/lib/miro-hub/status-in/site-a-3"
+      )
+
+      rb_status_text = hub.succeed(f"miro status --state {hub_state}")
+      print(rb_status_text)
+      assert f"desired: seq=2 system={site_a_v3_broken}" in rb_status_text, rb_status_text
+      assert "actual:  seq=1" in rb_status_text, rb_status_text
+      assert f"system={site_a_v2} model={model_sha256} health=healthy (ok)" in rb_status_text, rb_status_text
+      assert "rollout: seq=2 rolled_back (" in rb_status_text, rb_status_text
+      assert "health check failed" in rb_status_text, rb_status_text
+      assert "pending: none" in rb_status_text, rb_status_text
+
+      rb_status_json = json.loads(hub.succeed(f"miro status --state {hub_state} --json"))
+      rb_site = rb_status_json["sites"]["site-a"]
+      assert not rb_site.get("pending_bundles"), rb_site
+      rb_actual = rb_site["actual"]
+      assert rb_actual["last_applied_sequence"] == 1, rb_actual
+      assert rb_actual["current_system"] == site_a_v2, rb_actual
+      assert rb_actual["health"]["healthy"] is True, rb_actual
+      rb_events = rb_actual["rollout_events"]
+      assert len(rb_events) == 4, rb_events
+      assert rb_events[3]["sequence"] == 2 and rb_events[3]["outcome"] == "rolled_back", rb_events
+      assert "health check failed" in rb_events[3]["reason"], rb_events
     '';
 }
