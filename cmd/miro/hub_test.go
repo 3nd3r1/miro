@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"os"
@@ -27,6 +28,53 @@ func (f *fakeRunner) Run(_ context.Context, name string, args ...string) (string
 		return f.fn(name, args)
 	}
 	return "", nil
+}
+
+type testKeys struct {
+	hubPub      ed25519.PublicKey
+	hubKeyPath  string
+	sitePub     ed25519.PublicKey
+	sitePriv    ed25519.PrivateKey
+	siteKeyPath string
+	siteKeysDir string
+	nixKeyPath  string
+}
+
+func generateTestKeys(t *testing.T, dir string) testKeys {
+	t.Helper()
+	keysDir := filepath.Join(dir, "keys")
+	hubPub, hubPriv, err := bundle.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("generate hub key: %v", err)
+	}
+	sitePub, sitePriv, err := bundle.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("generate site key: %v", err)
+	}
+
+	hubKeyPath := filepath.Join(keysDir, "hub.key")
+	siteKeyPath := filepath.Join(keysDir, "site-a.pub")
+	nixKeyPath := filepath.Join(keysDir, "nix-cache.sec")
+
+	if err := bundle.WritePrivateKey(hubKeyPath, hubPriv); err != nil {
+		t.Fatal(err)
+	}
+	if err := bundle.WritePublicKey(siteKeyPath, sitePub); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(nixKeyPath, []byte("miro-test-1:fake-secret-key\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	return testKeys{
+		hubPub:      hubPub,
+		hubKeyPath:  hubKeyPath,
+		sitePub:     sitePub,
+		sitePriv:    sitePriv,
+		siteKeyPath: siteKeyPath,
+		siteKeysDir: keysDir,
+		nixKeyPath:  nixKeyPath,
+	}
 }
 
 func populateFakeCache(t *testing.T, toArg string) {
@@ -79,6 +127,7 @@ func TestStateLoadSaveRoundTrip(t *testing.T) {
 
 func TestHubBuildExportImportAndStatus(t *testing.T) {
 	tmp := t.TempDir()
+	keys := generateTestKeys(t, tmp)
 	statePath := filepath.Join(tmp, "hub-state.json")
 	modelSrc := filepath.Join(tmp, "tiny.gguf")
 	if err := os.WriteFile(modelSrc, []byte("gguf-model-data-v1"), 0o644); err != nil {
@@ -92,6 +141,7 @@ func TestHubBuildExportImportAndStatus(t *testing.T) {
 	const sysV1 = "/nix/store/1111-nixos-system-site-a"
 	const sysV2 = "/nix/store/2222-nixos-system-site-a"
 
+	var copyDests []string
 	runner := &fakeRunner{
 		fn: func(_ string, args []string) (string, error) {
 			if slicesContains(args, "build") {
@@ -99,6 +149,7 @@ func TestHubBuildExportImportAndStatus(t *testing.T) {
 			}
 			for i, a := range args {
 				if a == "--to" && i+1 < len(args) {
+					copyDests = append(copyDests, args[i+1])
 					populateFakeCache(t, args[i+1])
 				}
 			}
@@ -122,13 +173,15 @@ func TestHubBuildExportImportAndStatus(t *testing.T) {
 		t.Fatalf("Build got %q, want %q", built, sysV1)
 	}
 
-	// 2. Test Export (sequence 1, using built system + model)
+	// 2. Test Export (sequence 1, using built system + model + signing keys)
 	out1 := filepath.Join(tmp, "bundle-1")
 	m1, err := hub.Export(context.Background(), ExportOptions{
 		Site:        "site-a",
 		OutDir:      out1,
 		ModelPath:   modelSrc,
 		Compression: "none",
+		HubKeyPath:  keys.hubKeyPath,
+		NixKeyPath:  keys.nixKeyPath,
 	})
 	if err != nil {
 		t.Fatalf("Export 1: %v", err)
@@ -136,11 +189,12 @@ func TestHubBuildExportImportAndStatus(t *testing.T) {
 	if m1.Sequence != 1 || m1.BundleID != "site-a-seq-0001" || m1.TargetSystem != sysV1 {
 		t.Fatalf("unexpected manifest 1: %+v", m1)
 	}
-	if _, err := bundle.Verify(out1, "site-a"); err != nil {
-		t.Fatalf("Verify bundle 1: %v", err)
+	if _, err := bundle.VerifySigned(out1, "site-a", keys.hubPub); err != nil {
+		t.Fatalf("VerifySigned bundle 1: %v", err)
 	}
-
-	// Confirm model weights are stored content-addressed under models/<sha256>.
+	if len(copyDests) != 1 || !strings.Contains(copyDests[0], "secret-key="+keys.nixKeyPath) {
+		t.Fatalf("expected nix copy --to to include secret-key, got %v", copyDests)
+	}
 	if _, err := os.Stat(filepath.Join(out1, bundle.ModelsDir, wantModelSum)); err != nil {
 		t.Fatalf("expected model at models/%s: %v", wantModelSum, err)
 	}
@@ -153,12 +207,17 @@ func TestHubBuildExportImportAndStatus(t *testing.T) {
 		SystemPath:  sysV2,
 		ModelPath:   modelSrc,
 		Compression: "none",
+		HubKeyPath:  keys.hubKeyPath,
+		NixKeyPath:  keys.nixKeyPath,
 	})
 	if err != nil {
 		t.Fatalf("Export 2: %v", err)
 	}
 	if m2.Sequence != 2 || m2.TargetSystem != sysV2 {
 		t.Fatalf("unexpected manifest 2: %+v", m2)
+	}
+	if _, err := bundle.VerifySigned(out2, "site-a", keys.hubPub); err != nil {
+		t.Fatalf("VerifySigned bundle 2: %v", err)
 	}
 
 	// Status before import should list both pending bundles and actual: none.
@@ -178,7 +237,7 @@ func TestHubBuildExportImportAndStatus(t *testing.T) {
 		}
 	}
 
-	// 4. Import status for seq=2.
+	// 4. Import signed status for seq=2 using SiteKeysDir lookup.
 	statusDir := filepath.Join(tmp, "status-in")
 	sb := &status.Bundle{
 		SiteID:              "site-a",
@@ -188,10 +247,13 @@ func TestHubBuildExportImportAndStatus(t *testing.T) {
 		CurrentModelSHA256:  wantModelSum,
 		Health:              status.Health{Healthy: true, Message: "ok"},
 	}
-	if err := status.WriteDir(statusDir, sb); err != nil {
-		t.Fatalf("status.WriteDir: %v", err)
+	if err := status.WriteSignedDir(statusDir, sb, keys.sitePriv); err != nil {
+		t.Fatalf("status.WriteSignedDir: %v", err)
 	}
-	if _, err := hub.ImportStatus(statusDir); err != nil {
+	if _, err := hub.ImportStatus(ImportStatusOptions{
+		Path:        statusDir,
+		SiteKeysDir: keys.siteKeysDir,
+	}); err != nil {
 		t.Fatalf("ImportStatus: %v", err)
 	}
 
@@ -224,8 +286,132 @@ func TestHubBuildExportImportAndStatus(t *testing.T) {
 	}
 }
 
+func TestImportStatusRejectsBadSignaturesWithoutMutatingState(t *testing.T) {
+	tmp := t.TempDir()
+	keys := generateTestKeys(t, tmp)
+	_, roguePriv, err := bundle.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	statePath := filepath.Join(tmp, "hub-state.json")
+	hub := &Hub{StatePath: statePath}
+
+	// Seed valid initial state at seq=1.
+	validDir := filepath.Join(tmp, "status-valid")
+	if err := status.WriteSignedDir(validDir, &status.Bundle{
+		SiteID:              "site-a",
+		LastAppliedSequence: 1,
+		CurrentSystem:       "/nix/store/1111-v1",
+		CurrentGeneration:   1,
+		Health:              status.Health{Healthy: true, Message: "ok"},
+	}, keys.sitePriv); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hub.ImportStatus(ImportStatusOptions{
+		Path:        validDir,
+		SiteKeyPath: keys.siteKeyPath,
+	}); err != nil {
+		t.Fatalf("seed ImportStatus: %v", err)
+	}
+
+	assertStateUnchanged := func(t *testing.T) {
+		t.Helper()
+		st, err := LoadState(statePath)
+		if err != nil {
+			t.Fatalf("LoadState: %v", err)
+		}
+		actual := st.Sites["site-a"].Actual
+		if actual == nil || actual.LastAppliedSequence != 1 || actual.CurrentSystem != "/nix/store/1111-v1" {
+			t.Fatalf("hub state was mutated by rejected status: %+v", actual)
+		}
+	}
+
+	t.Run("unsigned status rejected", func(t *testing.T) {
+		dir := filepath.Join(tmp, "status-unsigned")
+		if err := status.WriteDir(dir, &status.Bundle{
+			SiteID:              "site-a",
+			LastAppliedSequence: 2,
+			CurrentSystem:       "/nix/store/2222-forged",
+			CurrentGeneration:   2,
+			Health:              status.Health{Healthy: true},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		_, err := hub.ImportStatus(ImportStatusOptions{Path: dir, SiteKeyPath: keys.siteKeyPath})
+		if !errors.Is(err, status.ErrUnsigned) {
+			t.Fatalf("expected ErrUnsigned, got %v", err)
+		}
+		assertStateUnchanged(t)
+	})
+
+	t.Run("tampered status rejected", func(t *testing.T) {
+		dir := filepath.Join(tmp, "status-tampered")
+		if err := status.WriteSignedDir(dir, &status.Bundle{
+			SiteID:              "site-a",
+			LastAppliedSequence: 2,
+			CurrentSystem:       "/nix/store/2222-v2",
+			CurrentGeneration:   2,
+			Health:              status.Health{Healthy: true, Message: "ok"},
+		}, keys.sitePriv); err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(dir, status.StatusFile)
+		data, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tampered := bytes.Replace(data, []byte("2222-v2"), []byte("9999-xx"), 1)
+		if err := os.WriteFile(p, tampered, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, err = hub.ImportStatus(ImportStatusOptions{Path: dir, SiteKeyPath: keys.siteKeyPath})
+		if !errors.Is(err, status.ErrInvalidSignature) {
+			t.Fatalf("expected ErrInvalidSignature, got %v", err)
+		}
+		assertStateUnchanged(t)
+	})
+
+	t.Run("wrong signing key rejected", func(t *testing.T) {
+		dir := filepath.Join(tmp, "status-wrong-key")
+		if err := status.WriteSignedDir(dir, &status.Bundle{
+			SiteID:              "site-a",
+			LastAppliedSequence: 2,
+			CurrentSystem:       "/nix/store/2222-rogue",
+			CurrentGeneration:   2,
+			Health:              status.Health{Healthy: true},
+		}, roguePriv); err != nil {
+			t.Fatal(err)
+		}
+		_, err := hub.ImportStatus(ImportStatusOptions{Path: dir, SiteKeysDir: keys.siteKeysDir})
+		if !errors.Is(err, status.ErrUnknownKey) {
+			t.Fatalf("expected ErrUnknownKey, got %v", err)
+		}
+		assertStateUnchanged(t)
+	})
+
+	t.Run("unknown site in keys dir rejected", func(t *testing.T) {
+		dir := filepath.Join(tmp, "status-unknown-site")
+		if err := status.WriteSignedDir(dir, &status.Bundle{
+			SiteID:              "site-unknown",
+			LastAppliedSequence: 1,
+			CurrentSystem:       "/nix/store/2222-rogue",
+			CurrentGeneration:   1,
+			Health:              status.Health{Healthy: true},
+		}, roguePriv); err != nil {
+			t.Fatal(err)
+		}
+		_, err := hub.ImportStatus(ImportStatusOptions{Path: dir, SiteKeysDir: keys.siteKeysDir})
+		if !errors.Is(err, status.ErrUnknownKey) {
+			t.Fatalf("expected ErrUnknownKey, got %v", err)
+		}
+		assertStateUnchanged(t)
+	})
+}
+
 func TestCLISubcommands(t *testing.T) {
 	tmp := t.TempDir()
+	keys := generateTestKeys(t, tmp)
 	statePath := filepath.Join(tmp, "state.json")
 	outDir := filepath.Join(tmp, "out")
 
@@ -255,7 +441,14 @@ func TestCLISubcommands(t *testing.T) {
 	stderr.Reset()
 	code := runWithRunner(
 		context.Background(),
-		[]string{"export", "--state", statePath, "--system", "/nix/store/aaaa-nixos-system-site-a", "site-a", outDir},
+		[]string{
+			"export",
+			"--state", statePath,
+			"--system", "/nix/store/aaaa-nixos-system-site-a",
+			"--hub-key", keys.hubKeyPath,
+			"--nix-key", keys.nixKeyPath,
+			"site-a", outDir,
+		},
 		runner,
 		&stdout,
 		&stderr,
@@ -268,19 +461,25 @@ func TestCLISubcommands(t *testing.T) {
 	}
 
 	statusDir := filepath.Join(tmp, "status")
-	if err := status.WriteDir(statusDir, &status.Bundle{
+	if err := status.WriteSignedDir(statusDir, &status.Bundle{
 		SiteID:              "site-a",
 		LastAppliedSequence: 1,
 		CurrentSystem:       "/nix/store/aaaa-nixos-system-site-a",
 		CurrentGeneration:   2,
 		Health:              status.Health{Healthy: true},
-	}); err != nil {
+	}, keys.sitePriv); err != nil {
 		t.Fatal(err)
 	}
 
 	stdout.Reset()
 	stderr.Reset()
-	if code := runWithRunner(context.Background(), []string{"import-status", "--state", statePath, statusDir}, runner, &stdout, &stderr); code != 0 {
+	if code := runWithRunner(
+		context.Background(),
+		[]string{"import-status", "--state", statePath, "--site-key", keys.siteKeyPath, statusDir},
+		runner,
+		&stdout,
+		&stderr,
+	); code != 0 {
 		t.Fatalf("import-status failed (%d): %s", code, stderr.String())
 	}
 
@@ -306,8 +505,32 @@ func TestHubRunnerErrors(t *testing.T) {
 	if _, err := hub.Build(context.Background(), ".", "site-a"); err == nil {
 		t.Fatalf("expected error from Build")
 	}
-	if _, err := hub.ImportStatus(filepath.Join(t.TempDir(), "missing")); err == nil {
-		t.Fatalf("expected error from ImportStatus on missing dir")
+	if _, err := hub.ImportStatus(ImportStatusOptions{Path: filepath.Join(t.TempDir(), "missing")}); err == nil {
+		t.Fatalf("expected error from ImportStatus without key")
+	}
+}
+
+func TestDevKeysLoadCleanly(t *testing.T) {
+	devDir := filepath.Join("..", "..", "keys", "dev")
+	if _, err := os.Stat(devDir); errors.Is(err, os.ErrNotExist) {
+		t.Skip("keys/dev not present in isolated build sandbox")
+	}
+	for _, name := range []string{"hub", "site-a"} {
+		priv, err := bundle.ReadPrivateKey(filepath.Join(devDir, name+".key"))
+		if err != nil {
+			t.Fatalf("ReadPrivateKey %s: %v", name, err)
+		}
+		pub, err := bundle.ReadPublicKey(filepath.Join(devDir, name+".pub"))
+		if err != nil {
+			t.Fatalf("ReadPublicKey %s: %v", name, err)
+		}
+		sig, err := bundle.SignBytes([]byte("miro-dev-check"), priv)
+		if err != nil {
+			t.Fatalf("SignBytes %s: %v", name, err)
+		}
+		if sig.KeyID != bundle.KeyFingerprint(pub) {
+			t.Fatalf("%s keypair mismatch: private key does not match public key", name)
+		}
 	}
 }
 

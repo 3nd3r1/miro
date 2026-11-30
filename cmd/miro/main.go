@@ -89,6 +89,8 @@ func runExport(ctx context.Context, args []string, runner Runner, stdout, stderr
 	modelName := fs.String("model-name", "", "optional display name for model artifact")
 	bundleID := fs.String("bundle-id", "", "optional bundle ID override")
 	compression := fs.String("compression", "none", "binary cache NAR compression (none, xz, zstd)")
+	hubKeyPath := fs.String("hub-key", os.Getenv("MIRO_HUB_KEY"), "path to hub ed25519 private key PEM")
+	nixKeyPath := fs.String("nix-key", os.Getenv("MIRO_NIX_KEY"), "path to Nix binary cache secret key")
 	if err := fs.Parse(args); err != nil {
 		return 1
 	}
@@ -111,6 +113,8 @@ func runExport(ctx context.Context, args []string, runner Runner, stdout, stderr
 		ModelName:   *modelName,
 		BundleID:    *bundleID,
 		Compression: *compression,
+		HubKeyPath:  *hubKeyPath,
+		NixKeyPath:  *nixKeyPath,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "miro export: %v\n", err)
@@ -124,11 +128,13 @@ func runImportStatus(args []string, runner Runner, stdout, stderr io.Writer) int
 	fs := flag.NewFlagSet("import-status", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	statePath := fs.String("state", "", "path to hub state file")
+	siteKeyPath := fs.String("site-key", os.Getenv("MIRO_SITE_KEY"), "path to site ed25519 public key PEM")
+	siteKeysDir := fs.String("site-keys-dir", os.Getenv("MIRO_SITE_KEYS_DIR"), "directory containing <site-id>.pub ed25519 keys")
 	if err := fs.Parse(args); err != nil {
 		return 1
 	}
 	if fs.NArg() != 1 {
-		fmt.Fprintln(stderr, "usage: miro import-status [--state <path>] <dir>")
+		fmt.Fprintln(stderr, "usage: miro import-status [--state <path>] [--site-key <file> | --site-keys-dir <dir>] <dir>")
 		return 1
 	}
 
@@ -136,7 +142,11 @@ func runImportStatus(args []string, runner Runner, stdout, stderr io.Writer) int
 		StatePath: resolveStatePath(*statePath),
 		Runner:    runner,
 	}
-	sb, err := hub.ImportStatus(fs.Arg(0))
+	sb, err := hub.ImportStatus(ImportStatusOptions{
+		Path:        fs.Arg(0),
+		SiteKeyPath: *siteKeyPath,
+		SiteKeysDir: *siteKeysDir,
+	})
 	if err != nil {
 		fmt.Fprintf(stderr, "miro import-status: %v\n", err)
 		return 1

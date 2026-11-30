@@ -102,23 +102,29 @@ type ExportOptions struct {
 	ModelName   string
 	BundleID    string
 	Compression string
+	HubKeyPath  string
+	NixKeyPath  string
 }
 
-// Export builds or takes a pre-built system closure, copies its Nix cache and optional model
-// weights into opts.OutDir, writes manifest.json, and records the export in hub state.
+// Export builds or takes a pre-built system closure, signs and copies its Nix cache and optional
+// model weights into opts.OutDir, writes manifest.json + manifest.sig, and records the export.
 func (h *Hub) Export(ctx context.Context, opts ExportOptions) (*bundle.Manifest, error) {
-	if strings.TrimSpace(opts.Site) == "" {
-		return nil, errors.New("site name is required")
+	if err := validateExportOptions(opts); err != nil {
+		return nil, err
 	}
-	if strings.TrimSpace(opts.OutDir) == "" {
-		return nil, errors.New("output directory is required")
+	hubPriv, err := bundle.ReadPrivateKey(opts.HubKeyPath)
+	if err != nil {
+		return nil, fmt.Errorf("load hub signing key: %w", err)
+	}
+	absNixKey, err := resolveReadableFile(opts.NixKeyPath, "nix signing key")
+	if err != nil {
+		return nil, err
 	}
 
 	systemPath, err := h.resolveSystemPath(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
-
 	st, err := LoadState(h.StatePath)
 	if err != nil {
 		return nil, err
@@ -129,7 +135,7 @@ func (h *Hub) Export(ctx context.Context, opts ExportOptions) (*bundle.Manifest,
 	if err != nil {
 		return nil, fmt.Errorf("resolve output directory: %w", err)
 	}
-	cacheFiles, err := h.exportNixCache(ctx, absOutDir, systemPath, opts.Compression)
+	cacheFiles, err := h.exportNixCache(ctx, absOutDir, systemPath, opts.Compression, absNixKey)
 	if err != nil {
 		return nil, err
 	}
@@ -139,8 +145,8 @@ func (h *Hub) Export(ctx context.Context, opts ExportOptions) (*bundle.Manifest,
 	}
 
 	m := h.buildManifest(site, opts, systemPath, models, cacheFiles)
-	if err := bundle.WriteManifest(filepath.Join(absOutDir, bundle.ManifestFile), m); err != nil {
-		return nil, fmt.Errorf("write manifest: %w", err)
+	if err := bundle.WriteSignedManifest(absOutDir, m, hubPriv); err != nil {
+		return nil, fmt.Errorf("write signed manifest: %w", err)
 	}
 
 	recordExport(site, m, modelSHA, absOutDir)
@@ -150,6 +156,37 @@ func (h *Hub) Export(ctx context.Context, opts ExportOptions) (*bundle.Manifest,
 	return m, nil
 }
 
+func validateExportOptions(opts ExportOptions) error {
+	if strings.TrimSpace(opts.Site) == "" {
+		return errors.New("site name is required")
+	}
+	if strings.TrimSpace(opts.OutDir) == "" {
+		return errors.New("output directory is required")
+	}
+	if strings.TrimSpace(opts.HubKeyPath) == "" {
+		return errors.New("hub signing key (--hub-key) is required")
+	}
+	if strings.TrimSpace(opts.NixKeyPath) == "" {
+		return errors.New("nix signing key (--nix-key) is required")
+	}
+	return nil
+}
+
+func resolveReadableFile(path, label string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", fmt.Errorf("resolve %s: %w", label, err)
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		return "", fmt.Errorf("stat %s %q: %w", label, abs, err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%s %q is not a regular file", label, abs)
+	}
+	return abs, nil
+}
+
 func (h *Hub) resolveSystemPath(ctx context.Context, opts ExportOptions) (string, error) {
 	if strings.TrimSpace(opts.SystemPath) != "" {
 		return strings.TrimSpace(opts.SystemPath), nil
@@ -157,15 +194,12 @@ func (h *Hub) resolveSystemPath(ctx context.Context, opts ExportOptions) (string
 	return h.Build(ctx, opts.FlakeRef, opts.Site)
 }
 
-func (h *Hub) exportNixCache(ctx context.Context, absOutDir, systemPath, compression string) ([]bundle.FileChecksum, error) {
+func (h *Hub) exportNixCache(ctx context.Context, absOutDir, systemPath, compression, nixKeyPath string) ([]bundle.FileChecksum, error) {
 	cacheDir := filepath.Join(absOutDir, bundle.CacheDir)
 	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
 		return nil, fmt.Errorf("create cache dir: %w", err)
 	}
-	dest := "file://" + cacheDir
-	if compression != "" {
-		dest += "?compression=" + compression
-	}
+	dest := buildCacheURI(cacheDir, compression, nixKeyPath)
 	_, err := h.runner().Run(
 		ctx,
 		"nix",
@@ -183,6 +217,20 @@ func (h *Hub) exportNixCache(ctx context.Context, absOutDir, systemPath, compres
 		return nil, fmt.Errorf("checksum cache dir: %w", err)
 	}
 	return files, nil
+}
+
+func buildCacheURI(cacheDir, compression, nixKeyPath string) string {
+	var params []string
+	if compression != "" {
+		params = append(params, "compression="+compression)
+	}
+	if nixKeyPath != "" {
+		params = append(params, "secret-key="+nixKeyPath)
+	}
+	if len(params) == 0 {
+		return "file://" + cacheDir
+	}
+	return "file://" + cacheDir + "?" + strings.Join(params, "&")
 }
 
 func exportModel(absOutDir, modelPath, modelName string) ([]bundle.ModelArtifact, string, error) {
@@ -251,12 +299,27 @@ func recordExport(site *SiteState, m *bundle.Manifest, modelSHA, absOutDir strin
 	})
 }
 
-// ImportStatus reads and validates a status bundle from dirOrFile and updates hub state.
-func (h *Hub) ImportStatus(dirOrFile string) (*status.Bundle, error) {
-	if strings.TrimSpace(dirOrFile) == "" {
+// ImportStatusOptions configures verified ingestion of a site status bundle.
+type ImportStatusOptions struct {
+	Path        string
+	SiteKeyPath string
+	SiteKeysDir string
+}
+
+// ImportStatus verifies status.sig against the configured site public key and updates hub state.
+func (h *Hub) ImportStatus(opts ImportStatusOptions) (*status.Bundle, error) {
+	if strings.TrimSpace(opts.Path) == "" {
 		return nil, errors.New("status path is required")
 	}
-	sb, err := readStatusBundle(dirOrFile)
+	siteKeyPath, err := resolveSiteKeyPath(opts)
+	if err != nil {
+		return nil, err
+	}
+	sitePub, err := bundle.ReadPublicKey(siteKeyPath)
+	if err != nil {
+		return nil, fmt.Errorf("load site public key: %w", err)
+	}
+	sb, err := readVerifiedStatusBundle(opts.Path, sitePub)
 	if err != nil {
 		return nil, err
 	}
@@ -284,15 +347,55 @@ func (h *Hub) ImportStatus(dirOrFile string) (*status.Bundle, error) {
 	return sb, nil
 }
 
-func readStatusBundle(dirOrFile string) (*status.Bundle, error) {
+func resolveSiteKeyPath(opts ImportStatusOptions) (string, error) {
+	if strings.TrimSpace(opts.SiteKeyPath) != "" {
+		return strings.TrimSpace(opts.SiteKeyPath), nil
+	}
+	if strings.TrimSpace(opts.SiteKeysDir) == "" {
+		return "", errors.New("site public key (--site-key or --site-keys-dir) is required")
+	}
+	siteID, err := peekStatusSiteID(opts.Path)
+	if err != nil {
+		return "", err
+	}
+	if strings.ContainsAny(siteID, `/\`) || siteID == "." || siteID == ".." {
+		return "", fmt.Errorf("%w: invalid site_id %q", status.ErrInvalidStatus, siteID)
+	}
+	keyPath := filepath.Join(opts.SiteKeysDir, siteID+".pub")
+	if _, err := os.Stat(keyPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("%w: no trusted public key for site %q", status.ErrUnknownKey, siteID)
+		}
+		return "", fmt.Errorf("stat site public key: %w", err)
+	}
+	return keyPath, nil
+}
+
+func peekStatusSiteID(dirOrFile string) (string, error) {
+	info, err := os.Stat(dirOrFile)
+	if err != nil {
+		return "", fmt.Errorf("stat status path: %w", err)
+	}
+	filePath := dirOrFile
+	if info.IsDir() {
+		filePath = filepath.Join(dirOrFile, status.StatusFile)
+	}
+	sb, err := status.ReadFile(filePath)
+	if err != nil {
+		return "", err
+	}
+	return sb.SiteID, nil
+}
+
+func readVerifiedStatusBundle(dirOrFile string, pub []byte) (*status.Bundle, error) {
 	info, err := os.Stat(dirOrFile)
 	if err != nil {
 		return nil, fmt.Errorf("stat status path: %w", err)
 	}
 	if info.IsDir() {
-		return status.ReadDir(dirOrFile)
+		return status.ReadVerifiedDir(dirOrFile, pub)
 	}
-	return status.ReadFile(dirOrFile)
+	return status.ReadVerifiedFile(dirOrFile, pub)
 }
 
 func filterPendingBundles(pending []ExportedBundle, appliedSeq uint64) []ExportedBundle {
