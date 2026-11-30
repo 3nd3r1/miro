@@ -1,21 +1,34 @@
 package status
 
 import (
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/3nd3r1/miro/internal/bundle"
 )
 
 const (
 	// StatusFile is the filename of the status JSON payload inside a status bundle directory.
 	StatusFile = "status.json"
+	// StatusSigFile is the filename of the detached ed25519 signature for status.json.
+	StatusSigFile = "status.sig"
 )
 
-// ErrInvalidStatus indicates a status bundle failed schema validation.
-var ErrInvalidStatus = errors.New("invalid status bundle")
+var (
+	// ErrInvalidStatus indicates a status bundle failed schema validation.
+	ErrInvalidStatus = errors.New("invalid status bundle")
+	// ErrUnsigned indicates status.sig is missing or empty.
+	ErrUnsigned = bundle.ErrUnsigned
+	// ErrInvalidSignature indicates status.sig is malformed or does not match status.json.
+	ErrInvalidSignature = bundle.ErrInvalidSignature
+	// ErrUnknownKey indicates status.sig was signed by an untrusted public key.
+	ErrUnknownKey = bundle.ErrUnknownKey
+)
 
 // Health reports the health of the local inference service on a site.
 type Health struct {
@@ -101,6 +114,42 @@ func ReadFile(path string) (*Bundle, error) {
 		return nil, err
 	}
 	return &b, nil
+}
+
+// WriteSignedDir validates b, writes status.json into dir, and signs it into status.sig.
+func WriteSignedDir(dir string, b *Bundle, priv ed25519.PrivateKey) error {
+	payloadPath := filepath.Join(dir, StatusFile)
+	sigPath := filepath.Join(dir, StatusSigFile)
+	if err := WriteFile(payloadPath, b); err != nil {
+		return err
+	}
+	return bundle.SignFile(payloadPath, sigPath, priv)
+}
+
+// ReadVerifiedDir verifies status.sig against status.json in dir using trustedPub and returns the status bundle.
+func ReadVerifiedDir(dir string, trustedPub ed25519.PublicKey) (*Bundle, error) {
+	payloadPath := filepath.Join(dir, StatusFile)
+	sigPath := filepath.Join(dir, StatusSigFile)
+	if err := bundle.VerifyFileSignature(payloadPath, sigPath, trustedPub); err != nil {
+		return nil, err
+	}
+	return ReadFile(payloadPath)
+}
+
+// ReadVerifiedFile verifies the sibling .sig file for path using trustedPub and returns the status bundle.
+func ReadVerifiedFile(path string, trustedPub ed25519.PublicKey) (*Bundle, error) {
+	sigPath := sigPathFor(path)
+	if err := bundle.VerifyFileSignature(path, sigPath, trustedPub); err != nil {
+		return nil, err
+	}
+	return ReadFile(path)
+}
+
+func sigPathFor(payloadPath string) string {
+	if base, ok := strings.CutSuffix(payloadPath, ".json"); ok {
+		return base + ".sig"
+	}
+	return payloadPath + ".sig"
 }
 
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
