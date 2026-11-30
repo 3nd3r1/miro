@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/3nd3r1/miro/internal/bundle"
+	"github.com/3nd3r1/miro/internal/eval"
 )
 
 func TestStatusDirRoundTrip(t *testing.T) {
@@ -109,6 +110,17 @@ func TestSignedStatusRoundTripAndErrors(t *testing.T) {
 		CurrentSystem:       "/nix/store/aaaa-nixos-system-site-a",
 		CurrentGeneration:   2,
 		Health:              Health{Healthy: true, Message: "ok"},
+		EvalResult: &eval.Result{
+			Suite:         "basic-smoke",
+			Passed:        true,
+			PassedCases:   2,
+			TotalCases:    2,
+			PassRate:      1.0,
+			PassThreshold: 1.0,
+			Cases: []eval.CaseResult{
+				{Name: "ping-pong", Passed: true, Output: "PONG"},
+			},
+		},
 	}
 
 	t.Run("valid signed status dir and file", func(t *testing.T) {

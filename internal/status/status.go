@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/3nd3r1/miro/internal/bundle"
+	"github.com/3nd3r1/miro/internal/eval"
 )
 
 const (
@@ -54,6 +55,7 @@ type Bundle struct {
 	CurrentGeneration   int            `json:"current_generation"`
 	CurrentModelSHA256  string         `json:"current_model_sha256,omitempty"`
 	Health              Health         `json:"health"`
+	EvalResult          *eval.Result   `json:"eval_result,omitempty"`
 	RolloutEvents       []RolloutEvent `json:"rollout_events,omitempty"`
 	AgentLogTail        []string       `json:"agent_log_tail,omitempty"`
 }

@@ -21,6 +21,8 @@ const (
 	CacheDir = "cache"
 	// ModelsDir is the subdirectory holding content-addressed model weights.
 	ModelsDir = "models"
+	// EvalDir is the subdirectory holding the bundled eval suite.
+	EvalDir = "eval"
 )
 
 var (
@@ -45,6 +47,7 @@ type Manifest struct {
 	Models       []ModelArtifact `json:"models,omitempty"`
 	CacheFiles   []FileChecksum  `json:"cache_files,omitempty"`
 	EvalSuite    string          `json:"eval_suite,omitempty"`
+	EvalFile     *FileChecksum   `json:"eval_file,omitempty"`
 	CreatedAt    string          `json:"created_at,omitempty"`
 }
 
@@ -82,7 +85,13 @@ func (m *Manifest) Validate() error {
 	if err := validateModels(m.Models); err != nil {
 		return err
 	}
-	return validateCacheFiles(m.CacheFiles)
+	if err := validateCacheFiles(m.CacheFiles); err != nil {
+		return err
+	}
+	if m.EvalFile != nil {
+		return validateFileChecksum("eval_file", *m.EvalFile)
+	}
+	return nil
 }
 
 func validateModels(models []ModelArtifact) error {
@@ -99,15 +108,22 @@ func validateModels(models []ModelArtifact) error {
 
 func validateCacheFiles(files []FileChecksum) error {
 	for i, cf := range files {
-		if !fs.ValidPath(cf.Path) || cf.Path == "." {
-			return fmt.Errorf("%w: cache_files[%d] has invalid path %q", ErrInvalidManifest, i, cf.Path)
+		if err := validateFileChecksum(fmt.Sprintf("cache_files[%d]", i), cf); err != nil {
+			return err
 		}
-		if !IsHexSHA256(cf.SHA256) {
-			return fmt.Errorf("%w: cache_files[%d] has invalid sha256 %q", ErrInvalidManifest, i, cf.SHA256)
-		}
-		if cf.Size < 0 {
-			return fmt.Errorf("%w: cache_files[%d] has negative size %d", ErrInvalidManifest, i, cf.Size)
-		}
+	}
+	return nil
+}
+
+func validateFileChecksum(field string, cf FileChecksum) error {
+	if !fs.ValidPath(cf.Path) || cf.Path == "." {
+		return fmt.Errorf("%w: %s has invalid path %q", ErrInvalidManifest, field, cf.Path)
+	}
+	if !IsHexSHA256(cf.SHA256) {
+		return fmt.Errorf("%w: %s has invalid sha256 %q", ErrInvalidManifest, field, cf.SHA256)
+	}
+	if cf.Size < 0 {
+		return fmt.Errorf("%w: %s has negative size %d", ErrInvalidManifest, field, cf.Size)
 	}
 	return nil
 }
@@ -203,6 +219,13 @@ func Verify(bundleDir, expectedSiteID string) (*Manifest, error) {
 		cachePath := filepath.Join(bundleDir, CacheDir, filepath.FromSlash(cf.Path))
 		if err := verifyFile(cachePath, cf.SHA256, cf.Size); err != nil {
 			return nil, fmt.Errorf("cache file %s: %w", cf.Path, err)
+		}
+	}
+
+	if m.EvalFile != nil {
+		evalPath := filepath.Join(bundleDir, EvalDir, filepath.FromSlash(m.EvalFile.Path))
+		if err := verifyFile(evalPath, m.EvalFile.SHA256, m.EvalFile.Size); err != nil {
+			return nil, fmt.Errorf("eval file %s: %w", m.EvalFile.Path, err)
 		}
 	}
 

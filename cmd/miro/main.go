@@ -87,6 +87,7 @@ func runExport(ctx context.Context, args []string, runner Runner, stdout, stderr
 	baseSystem := fs.String("base-system", "", "optional base system store path")
 	modelPath := fs.String("model", "", "path to GGUF model file to include in models/<sha256>")
 	modelName := fs.String("model-name", "", "optional display name for model artifact")
+	evalPath := fs.String("eval", "", "optional path to JSON eval suite to include in eval/")
 	bundleID := fs.String("bundle-id", "", "optional bundle ID override")
 	compression := fs.String("compression", "none", "binary cache NAR compression (none, xz, zstd)")
 	hubKeyPath := fs.String("hub-key", os.Getenv("MIRO_HUB_KEY"), "path to hub ed25519 private key PEM")
@@ -111,6 +112,7 @@ func runExport(ctx context.Context, args []string, runner Runner, stdout, stderr
 		BaseSystem:  *baseSystem,
 		ModelPath:   *modelPath,
 		ModelName:   *modelName,
+		EvalPath:    *evalPath,
 		BundleID:    *bundleID,
 		Compression: *compression,
 		HubKeyPath:  *hubKeyPath,

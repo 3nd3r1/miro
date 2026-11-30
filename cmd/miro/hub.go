@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/3nd3r1/miro/internal/bundle"
+	"github.com/3nd3r1/miro/internal/eval"
 	"github.com/3nd3r1/miro/internal/status"
 )
 
@@ -100,6 +101,7 @@ type ExportOptions struct {
 	BaseSystem  string
 	ModelPath   string
 	ModelName   string
+	EvalPath    string
 	BundleID    string
 	Compression string
 	HubKeyPath  string
@@ -143,8 +145,12 @@ func (h *Hub) Export(ctx context.Context, opts ExportOptions) (*bundle.Manifest,
 	if err != nil {
 		return nil, err
 	}
+	evalSuite, evalFile, err := exportEval(absOutDir, opts.EvalPath)
+	if err != nil {
+		return nil, err
+	}
 
-	m := h.buildManifest(site, opts, systemPath, models, cacheFiles)
+	m := h.buildManifest(site, opts, systemPath, models, cacheFiles, evalSuite, evalFile)
 	if err := bundle.WriteSignedManifest(absOutDir, m, hubPriv); err != nil {
 		return nil, fmt.Errorf("write signed manifest: %w", err)
 	}
@@ -252,12 +258,38 @@ func exportModel(absOutDir, modelPath, modelName string) ([]bundle.ModelArtifact
 	return []bundle.ModelArtifact{{Name: name, SHA256: sum, Size: size}}, sum, nil
 }
 
+func exportEval(absOutDir, evalPath string) (string, *bundle.FileChecksum, error) {
+	if strings.TrimSpace(evalPath) == "" {
+		return "", nil, nil
+	}
+	suite, err := eval.ReadSuite(evalPath)
+	if err != nil {
+		return "", nil, fmt.Errorf("validate eval suite %q: %w", evalPath, err)
+	}
+	sum, size, err := bundle.HashFile(evalPath)
+	if err != nil {
+		return "", nil, fmt.Errorf("hash eval suite %q: %w", evalPath, err)
+	}
+	fileName := filepath.Base(evalPath)
+	destPath := filepath.Join(absOutDir, bundle.EvalDir, fileName)
+	if err := copyFileAtomic(evalPath, destPath, 0o644); err != nil {
+		return "", nil, fmt.Errorf("copy eval suite to bundle: %w", err)
+	}
+	return suite.Name, &bundle.FileChecksum{
+		Path:   fileName,
+		SHA256: sum,
+		Size:   size,
+	}, nil
+}
+
 func (h *Hub) buildManifest(
 	site *SiteState,
 	opts ExportOptions,
 	systemPath string,
 	models []bundle.ModelArtifact,
 	cacheFiles []bundle.FileChecksum,
+	evalSuite string,
+	evalFile *bundle.FileChecksum,
 ) *bundle.Manifest {
 	seq := site.LastExportedSequence + 1
 	bundleID := strings.TrimSpace(opts.BundleID)
@@ -276,6 +308,8 @@ func (h *Hub) buildManifest(
 		BaseSystem:   baseSystem,
 		Models:       models,
 		CacheFiles:   cacheFiles,
+		EvalSuite:    evalSuite,
+		EvalFile:     evalFile,
 		CreatedAt:    h.now().UTC().Format(time.RFC3339),
 	}
 }
@@ -335,6 +369,7 @@ func (h *Hub) ImportStatus(opts ImportStatusOptions) (*status.Bundle, error) {
 		CurrentGeneration:   sb.CurrentGeneration,
 		CurrentModelSHA256:  sb.CurrentModelSHA256,
 		Health:              sb.Health,
+		EvalResult:          sb.EvalResult,
 		RolloutEvents:       sb.RolloutEvents,
 		AgentLogTail:        sb.AgentLogTail,
 		ImportedAt:          h.now().UTC().Format(time.RFC3339),
@@ -490,6 +525,7 @@ func writeSiteStatus(w io.Writer, site *SiteState) {
 			emptyDash(site.Actual.CurrentModelSHA256),
 			healthStr,
 		)
+		writeEvalSummary(w, site.Actual.EvalResult)
 		writeLatestRolloutFailure(w, site.Actual.RolloutEvents)
 	} else {
 		fmt.Fprintln(w, "  actual:  none")
@@ -504,6 +540,18 @@ func writeSiteStatus(w io.Writer, site *SiteState) {
 		pendingParts = append(pendingParts, fmt.Sprintf("%s(seq=%d)", b.BundleID, b.Sequence))
 	}
 	fmt.Fprintf(w, "  pending: %s\n", strings.Join(pendingParts, ", "))
+}
+
+func writeEvalSummary(w io.Writer, res *eval.Result) {
+	if res == nil {
+		return
+	}
+	state := "failed"
+	if res.Passed {
+		state = "passed"
+	}
+	fmt.Fprintf(w, "  eval:    %s %s (%d/%d, threshold=%.0f%%)\n",
+		res.Suite, state, res.PassedCases, res.TotalCases, res.PassThreshold*100)
 }
 
 func writeLatestRolloutFailure(w io.Writer, events []status.RolloutEvent) {

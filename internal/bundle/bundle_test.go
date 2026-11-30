@@ -276,3 +276,66 @@ func TestVerifyCorruptAndMismatchCases(t *testing.T) {
 		}
 	})
 }
+
+func TestVerifyEvalFileCases(t *testing.T) {
+	setupWithEval := func(t *testing.T) (string, string) {
+		t.Helper()
+		dir, m := createValidBundle(t)
+		evalBytes := []byte(`{"name":"basic","pass_threshold":1,"cases":[{"name":"c1","prompt":"hi","contains":"hi"}]}`)
+		evalPath := filepath.Join(dir, EvalDir, "basic.json")
+		if err := os.MkdirAll(filepath.Dir(evalPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(evalPath, evalBytes, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		m.EvalSuite = "basic"
+		m.EvalFile = &FileChecksum{
+			Path:   "basic.json",
+			SHA256: sha256Bytes(evalBytes),
+			Size:   int64(len(evalBytes)),
+		}
+		if err := WriteManifest(filepath.Join(dir, ManifestFile), m); err != nil {
+			t.Fatal(err)
+		}
+		return dir, evalPath
+	}
+
+	t.Run("valid eval file", func(t *testing.T) {
+		dir, _ := setupWithEval(t)
+		got, err := Verify(dir, "site-a")
+		if err != nil {
+			t.Fatalf("Verify: %v", err)
+		}
+		if got.EvalSuite != "basic" || got.EvalFile == nil || got.EvalFile.Path != "basic.json" {
+			t.Fatalf("unexpected eval metadata: %+v", got)
+		}
+	})
+
+	t.Run("missing eval file is incomplete", func(t *testing.T) {
+		dir, evalPath := setupWithEval(t)
+		if err := os.Remove(evalPath); err != nil {
+			t.Fatal(err)
+		}
+		_, err := Verify(dir, "site-a")
+		if !errors.Is(err, ErrIncomplete) {
+			t.Fatalf("expected ErrIncomplete, got %v", err)
+		}
+	})
+
+	t.Run("tampered eval file is corrupt", func(t *testing.T) {
+		dir, evalPath := setupWithEval(t)
+		orig, err := os.ReadFile(evalPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		orig[0] = 'X'
+		if err := os.WriteFile(evalPath, orig, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, err = Verify(dir, "site-a")
+		if !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("expected ErrCorrupt, got %v", err)
+		}
+	})
+}

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/3nd3r1/miro/internal/eval"
 	"github.com/3nd3r1/miro/internal/status"
 )
 
@@ -52,6 +53,7 @@ type ActualState struct {
 	CurrentGeneration   int                   `json:"current_generation"`
 	CurrentModelSHA256  string                `json:"current_model_sha256,omitempty"`
 	Health              status.Health         `json:"health"`
+	EvalResult          *eval.Result          `json:"eval_result,omitempty"`
 	RolloutEvents       []status.RolloutEvent `json:"rollout_events,omitempty"`
 	AgentLogTail        []string              `json:"agent_log_tail,omitempty"`
 	ImportedAt          string                `json:"imported_at,omitempty"`

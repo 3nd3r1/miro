@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/3nd3r1/miro/internal/bundle"
+	"github.com/3nd3r1/miro/internal/eval"
 	"github.com/3nd3r1/miro/internal/status"
 )
 
@@ -689,5 +690,113 @@ func TestImportStatusClearsTerminalPendingBundlesAndDisplaysRollbackReason(t *te
 	pending := st.Sites["site-a"].PendingBundles
 	if len(pending) != 1 || pending[0].Sequence != 5 {
 		t.Fatalf("expected only seq=5 to remain pending, got %+v", pending)
+	}
+}
+
+func TestHubExportWithEvalAndStatusDisplay(t *testing.T) {
+	tmp := t.TempDir()
+	keys := generateTestKeys(t, tmp)
+	statePath := filepath.Join(tmp, "hub-state.json")
+	evalSrc := filepath.Join(tmp, "basic.json")
+	if err := os.WriteFile(evalSrc, []byte(`{"name":"basic-smoke","pass_threshold":1,"cases":[{"name":"c1","prompt":"hi","contains":"hi"}]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	runner := &fakeRunner{
+		fn: func(_ string, args []string) (string, error) {
+			for i, a := range args {
+				if a == "--to" && i+1 < len(args) {
+					populateFakeCache(t, args[i+1])
+				}
+			}
+			return "", nil
+		},
+	}
+	hub := &Hub{
+		StatePath: statePath,
+		Runner:    runner,
+	}
+
+	outDir := filepath.Join(tmp, "bundle-eval")
+	m, err := hub.Export(context.Background(), ExportOptions{
+		Site:        "site-a",
+		OutDir:      outDir,
+		SystemPath:  "/nix/store/1111-v1",
+		EvalPath:    evalSrc,
+		Compression: "none",
+		HubKeyPath:  keys.hubKeyPath,
+		NixKeyPath:  keys.nixKeyPath,
+	})
+	if err != nil {
+		t.Fatalf("Export with eval: %v", err)
+	}
+	if m.EvalSuite != "basic-smoke" || m.EvalFile == nil || m.EvalFile.Path != "basic.json" {
+		t.Fatalf("unexpected manifest eval metadata: %+v", m)
+	}
+	if _, err := bundle.VerifySigned(outDir, "site-a", keys.hubPub); err != nil {
+		t.Fatalf("VerifySigned with eval: %v", err)
+	}
+
+	// Invalid eval suite must fail export.
+	badEval := filepath.Join(tmp, "bad.json")
+	if err := os.WriteFile(badEval, []byte(`{"name":"bad"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hub.Export(context.Background(), ExportOptions{
+		Site:        "site-a",
+		OutDir:      filepath.Join(tmp, "bundle-bad-eval"),
+		SystemPath:  "/nix/store/2222-v2",
+		EvalPath:    badEval,
+		Compression: "none",
+		HubKeyPath:  keys.hubKeyPath,
+		NixKeyPath:  keys.nixKeyPath,
+	}); err == nil {
+		t.Fatalf("expected error exporting invalid eval suite")
+	}
+
+	// Import status with EvalResult and verify text + JSON output.
+	statusDir := filepath.Join(tmp, "status-eval")
+	if err := status.WriteSignedDir(statusDir, &status.Bundle{
+		SiteID:              "site-a",
+		LastAppliedSequence: 1,
+		CurrentSystem:       "/nix/store/1111-v1",
+		CurrentGeneration:   2,
+		Health:              status.Health{Healthy: true, Message: "ok"},
+		EvalResult: &eval.Result{
+			Suite:         "basic-smoke",
+			Passed:        true,
+			PassedCases:   2,
+			TotalCases:    2,
+			PassRate:      1.0,
+			PassThreshold: 1.0,
+		},
+	}, keys.sitePriv); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hub.ImportStatus(ImportStatusOptions{
+		Path:        statusDir,
+		SiteKeysDir: keys.siteKeysDir,
+	}); err != nil {
+		t.Fatalf("ImportStatus: %v", err)
+	}
+
+	var textBuf bytes.Buffer
+	if err := hub.WriteStatus(&textBuf, false); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(textBuf.String(), "eval:    basic-smoke passed (2/2, threshold=100%)") {
+		t.Fatalf("status text missing eval summary:\n%s", textBuf.String())
+	}
+
+	var jsonBuf bytes.Buffer
+	if err := hub.WriteStatus(&jsonBuf, true); err != nil {
+		t.Fatal(err)
+	}
+	var decoded HubState
+	if err := json.Unmarshal(jsonBuf.Bytes(), &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.Sites["site-a"].Actual.EvalResult == nil || !decoded.Sites["site-a"].Actual.EvalResult.Passed {
+		t.Fatalf("missing eval_result in json status: %+v", decoded.Sites["site-a"].Actual)
 	}
 }
