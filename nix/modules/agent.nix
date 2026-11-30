@@ -67,6 +67,24 @@ in
       default = "llama-cpp.service";
       description = "Systemd unit ensured active after system activation (empty to skip).";
     };
+
+    trustedNixPublicKeys = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = "Nix binary cache public keys trusted by this offline site.";
+    };
+
+    hubPublicKeyFile = lib.mkOption {
+      type = lib.types.nullOr (lib.types.either lib.types.path lib.types.str);
+      default = null;
+      description = "Path to the trusted hub ed25519 public key PEM for verifying manifest.sig.";
+    };
+
+    sitePrivateKeyFile = lib.mkOption {
+      type = lib.types.nullOr (lib.types.either lib.types.path lib.types.str);
+      default = null;
+      description = "Path to this site's ed25519 private key PEM for signing status.sig.";
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -79,16 +97,28 @@ in
         assertion = !(lib.hasPrefix "/nix/store" cfg.modelsDir);
         message = "miro.agent.modelsDir must live outside /nix/store";
       }
+      {
+        assertion = cfg.trustedNixPublicKeys != [ ];
+        message = "miro.agent.trustedNixPublicKeys must contain at least one hub public key";
+      }
+      {
+        assertion = cfg.hubPublicKeyFile != null;
+        message = "miro.agent.hubPublicKeyFile must be set";
+      }
+      {
+        assertion = cfg.sitePrivateKeyFile != null;
+        message = "miro.agent.sitePrivateKeyFile must be set";
+      }
     ];
 
-    # Air-gapped site: disable all remote substituters.
-    # Unsigned m-1 bundles use require-sigs = false; m-2 enables signature verification.
+    # Air-gapped site: disable all remote substituters and trust only hub Nix binary cache key(s).
     system.switch.enable = true;
 
     nix.settings = {
       substituters = lib.mkForce [ ];
       trusted-substituters = lib.mkForce [ ];
-      require-sigs = lib.mkDefault false;
+      require-sigs = lib.mkForce true;
+      trusted-public-keys = lib.mkForce cfg.trustedNixPublicKeys;
       experimental-features = [ "nix-command" ];
     };
 
@@ -136,6 +166,10 @@ in
           cfg.healthTimeout
           "--inference-unit"
           cfg.inferenceUnit
+          "--hub-pub-key"
+          "${cfg.hubPublicKeyFile}"
+          "--site-key"
+          "${cfg.sitePrivateKeyFile}"
         ];
       };
     };

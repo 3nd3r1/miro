@@ -1,4 +1,4 @@
-{ ... }:
+{ lib, ... }:
 {
   imports = [
     ../modules/agent.nix
@@ -17,6 +17,12 @@
   miro.agent = {
     enable = true;
     siteId = "site-a";
+    # Dev-only keys (insecure; see keys/dev/README.md).
+    trustedNixPublicKeys = [
+      (lib.strings.trim (builtins.readFile ../../keys/dev/nix-cache.pub))
+    ];
+    hubPublicKeyFile = ../../keys/dev/hub.pub;
+    sitePrivateKeyFile = ../../keys/dev/site-a.key;
   };
 
   miro.inference = {
