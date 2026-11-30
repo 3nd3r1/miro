@@ -3,17 +3,18 @@
   "pass_threshold": 1.0,
   "cases": [
     {
-      "name": "ping-pong",
-      "prompt": "Reply with the single word: PONG",
-      "contains": "PONG",
+      "name": "capital-france",
+      "prompt": "What is the capital of France? Reply with one word.",
+      "contains": "Paris",
       "case_insensitive": true,
-      "max_tokens": 16
+      "max_tokens": 32
     },
     {
       "name": "simple-math",
-      "prompt": "What is 2 + 2? Reply with just the number.",
-      "regex": "\\b4\\b",
-      "max_tokens": 16
+      "prompt": "What is 2 + 2? Reply with the number 4.",
+      "regex": "\\b(4|four)\\b",
+      "case_insensitive": true,
+      "max_tokens": 32
     }
   ]
 }

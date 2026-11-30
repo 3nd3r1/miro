@@ -6,6 +6,7 @@
 let
   model = models.qwen25-05b;
   devKeys = ../../keys/dev;
+  evalsDir = ../../evals;
 
   siteABase = {
     imports = [ ../sites/site-a.nix ];
@@ -56,6 +57,14 @@ pkgs.testers.runNixOSTest {
       miro.inference.modelSha256 = pkgs.lib.mkForce "0000000000000000000000000000000000000000000000000000000000000000";
     };
 
+    # Healthy-server generation delivered with a failing eval suite to verify
+    # eval-gate rollback even when /health succeeds.
+    site_a_v4_bad_eval = {
+      imports = [ siteABase ];
+      environment.etc."miro-release".text = "v4-eval\n";
+      miro.inference.extraSettings.ctx-size = pkgs.lib.mkForce 1024;
+    };
+
     hub =
       { nodes, ... }:
       {
@@ -68,8 +77,10 @@ pkgs.testers.runNixOSTest {
           additionalPaths = [
             nodes.site_a_v2.system.build.toplevel
             nodes.site_a_v3_broken.system.build.toplevel
+            nodes.site_a_v4_bad_eval.system.build.toplevel
             model.file
             devKeys
+            evalsDir
           ];
         };
 
@@ -92,6 +103,7 @@ pkgs.testers.runNixOSTest {
     let
       siteAV2Path = "${nodes.site_a_v2.system.build.toplevel}";
       siteAV3BrokenPath = "${nodes.site_a_v3_broken.system.build.toplevel}";
+      siteAV4BadEvalPath = "${nodes.site_a_v4_bad_eval.system.build.toplevel}";
     in
     ''
       import datetime
@@ -102,10 +114,12 @@ pkgs.testers.runNixOSTest {
 
       site_a_v2 = "${siteAV2Path}"
       site_a_v3_broken = "${siteAV3BrokenPath}"
+      site_a_v4_bad_eval = "${siteAV4BadEvalPath}"
       model_file = "${model.file}"
       model_name = "${model.name}"
       model_sha256 = "${model.sha256}"
       dev_keys = "${devKeys}"
+      evals_dir = "${evalsDir}"
       hub_key = f"{dev_keys}/hub.key"
       nix_key = f"{dev_keys}/nix-cache.sec"
       hub_state = "/var/lib/miro-hub/state.json"
@@ -127,14 +141,16 @@ pkgs.testers.runNixOSTest {
       assert site_a.succeed("cat /etc/miro-release").strip() == "v1"
       site_a.fail(f"test -e /var/lib/miro/models/{model_sha256}")
 
-      # 1. Hub exports a signed bundle for site-a v2 (signed Nix cache + manifest.sig).
+      # 1. Hub exports a signed bundle for site-a v2 (signed Nix cache + manifest.sig + passing eval suite).
       hub.succeed(
         f"miro export --state {hub_state} --system {site_a_v2} "
         f"--model {model_file} --model-name {model_name} "
+        f"--eval {evals_dir}/basic.json "
         f"--hub-key {hub_key} --nix-key {nix_key} "
         f"site-a /var/lib/miro-hub/outbound/site-a-seq-0001"
       )
       hub.succeed("test -f /var/lib/miro-hub/outbound/site-a-seq-0001/manifest.sig")
+      hub.succeed("test -f /var/lib/miro-hub/outbound/site-a-seq-0001/eval/basic.json")
       hub.succeed("grep -q '^Sig: miro-dev-1:' /var/lib/miro-hub/outbound/site-a-seq-0001/cache/*.narinfo")
 
       before_status = hub.succeed(f"miro status --state {hub_state}")
@@ -147,9 +163,11 @@ pkgs.testers.runNixOSTest {
       bundle_host_dir = out_root / "courier" / "outbound" / "site-a-seq-0001"
       assert (bundle_host_dir / "manifest.json").is_file()
       assert (bundle_host_dir / "manifest.sig").is_file()
+      assert (bundle_host_dir / "eval" / "basic.json").is_file()
 
-      # 3. Partial copy test: deliver cache/, manifest.json, and manifest.sig without models/<sha256>.
+      # 3. Partial copy test: deliver cache/, eval/, manifest.json, and manifest.sig without models/<sha256>.
       site_a.copy_from_host(str(bundle_host_dir / "cache"), "/var/lib/miro/transfer/.seq1-staging/cache")
+      site_a.copy_from_host(str(bundle_host_dir / "eval"), "/var/lib/miro/transfer/.seq1-staging/eval")
       site_a.copy_from_host(
         str(bundle_host_dir / "manifest.json"),
         "/var/lib/miro/transfer/.seq1-staging/manifest.json",
@@ -226,6 +244,7 @@ pkgs.testers.runNixOSTest {
       assert "site: site-a" in after_status, after_status
       assert f"desired: seq=1 system={site_a_v2} model={model_sha256}" in after_status, after_status
       assert f"system={site_a_v2} model={model_sha256} health=healthy (ok)" in after_status, after_status
+      assert "eval:    basic-smoke passed (2/2, threshold=100%)" in after_status, after_status
       assert "pending: none" in after_status, after_status
 
       # 8. Deliver a tampered/bad-signature bundle to site-a and verify rejection without changing v2.
@@ -369,5 +388,82 @@ pkgs.testers.runNixOSTest {
       assert len(rb_events) == 4, rb_events
       assert rb_events[3]["sequence"] == 2 and rb_events[3]["outcome"] == "rolled_back", rb_events
       assert "health check failed" in rb_events[3]["reason"], rb_events
+
+      # 16. Hub exports signed seq=3 targeting healthy-server v4 with a failing eval suite.
+      hub.succeed(
+        f"miro export --state {hub_state} --system {site_a_v4_bad_eval} "
+        f"--eval {evals_dir}/failing.json "
+        f"--hub-key {hub_key} --nix-key {nix_key} "
+        f"site-a /var/lib/miro-hub/outbound/site-a-seq-0003"
+      )
+      hub.copy_from_machine("/var/lib/miro-hub/outbound/site-a-seq-0003", "courier/outbound-3")
+      bundle3_host_dir = out_root / "courier" / "outbound-3" / "site-a-seq-0003"
+      assert (bundle3_host_dir / "eval" / "failing.json").is_file()
+
+      site_a.copy_from_host(str(bundle3_host_dir), "/var/lib/miro/transfer/.seq3-staging")
+      site_a.succeed("mv /var/lib/miro/transfer/.seq3-staging /var/lib/miro/transfer/inbound/site-a-seq-0003")
+      shutil.rmtree(out_root / "courier" / "outbound-3")
+
+      # 17. Wait for miro-agent to fail the eval gate, roll back to v2, and emit signed status.
+      site_a.wait_until_succeeds(
+        "test \"$(jq '.rollout_events | length' /var/lib/miro/transfer/status-out/status.json)\" -eq 5",
+        timeout=datetime.timedelta(seconds=180),
+      )
+      site_a.wait_until_succeeds(
+        "test \"$(systemctl show -p ActiveState --value miro-agent.service)\" = inactive",
+        timeout=datetime.timedelta(seconds=60),
+      )
+      assert site_a.succeed("cat /etc/miro-release").strip() == "v2"
+      assert site_a.succeed("readlink -f /run/current-system").strip() == site_a_v2
+      site_a.wait_for_open_port(8080)
+      site_a.wait_until_succeeds("curl -fsS http://127.0.0.1:8080/health")
+      ev_rb_resp = site_a.succeed(
+        f"curl -fsS -H 'Content-Type: application/json' -d '{payload}' http://127.0.0.1:8080/v1/chat/completions"
+      )
+      assert len(json.loads(ev_rb_resp)["choices"][0]["message"]["content"].strip()) > 0, ev_rb_resp
+
+      # 18. Re-triggering miro-agent.service with seq=3 still in inbound/ must not flap.
+      site_a.succeed("systemctl start miro-agent.service")
+      site_a.wait_until_succeeds(
+        "test \"$(systemctl show -p ActiveState --value miro-agent.service)\" = inactive",
+        timeout=datetime.timedelta(seconds=30),
+      )
+      assert site_a.succeed("cat /etc/miro-release").strip() == "v2"
+      assert site_a.succeed("readlink -f /run/current-system").strip() == site_a_v2
+      event_count_after_eval = int(
+        site_a.succeed("jq '.rollout_events | length' /var/lib/miro/transfer/status-out/status.json").strip()
+      )
+      assert event_count_after_eval == 5, f"expected 5 rollout events, got {event_count_after_eval}"
+
+      # 19. Courier returns eval-rollback status to hub; verify hub displays eval failure and rollback reason.
+      site_a.copy_from_machine("/var/lib/miro/transfer/status-out", "courier/status-4")
+      status4_host_dir = out_root / "courier" / "status-4" / "status-out"
+      hub.copy_from_host(str(status4_host_dir), "/var/lib/miro-hub/status-in/site-a-4")
+      hub.succeed(
+        f"miro import-status --state {hub_state} --site-keys-dir {dev_keys} /var/lib/miro-hub/status-in/site-a-4"
+      )
+
+      ev_status_text = hub.succeed(f"miro status --state {hub_state}")
+      print(ev_status_text)
+      assert f"desired: seq=3 system={site_a_v4_bad_eval}" in ev_status_text, ev_status_text
+      assert "actual:  seq=1" in ev_status_text, ev_status_text
+      assert f"system={site_a_v2} model={model_sha256} health=healthy (ok)" in ev_status_text, ev_status_text
+      assert "eval:    failing-gate failed (0/1, threshold=100%)" in ev_status_text, ev_status_text
+      assert "rollout: seq=3 rolled_back (eval gate failed:" in ev_status_text, ev_status_text
+      assert "pending: none" in ev_status_text, ev_status_text
+
+      ev_status_json = json.loads(hub.succeed(f"miro status --state {hub_state} --json"))
+      ev_site = ev_status_json["sites"]["site-a"]
+      assert not ev_site.get("pending_bundles"), ev_site
+      ev_actual = ev_site["actual"]
+      assert ev_actual["last_applied_sequence"] == 1, ev_actual
+      assert ev_actual["current_system"] == site_a_v2, ev_actual
+      assert ev_actual["health"]["healthy"] is True, ev_actual
+      assert ev_actual["eval_result"]["suite"] == "failing-gate", ev_actual
+      assert ev_actual["eval_result"]["passed"] is False, ev_actual
+      assert len(ev_actual["rollout_events"]) == 5, ev_actual
+      assert ev_actual["rollout_events"][4]["sequence"] == 3, ev_actual
+      assert ev_actual["rollout_events"][4]["outcome"] == "rolled_back", ev_actual
+      assert "eval gate failed" in ev_actual["rollout_events"][4]["reason"], ev_actual
     '';
 }

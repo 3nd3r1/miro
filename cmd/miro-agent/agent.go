@@ -541,6 +541,11 @@ func (a *Agent) runEvalGate(ctx context.Context, st *AgentState, evalPath string
 	}
 	st.LastEvalResult = res
 	if !res.Passed {
+		for _, c := range res.Cases {
+			if !c.Passed {
+				a.recordLog(st, fmt.Sprintf("eval case %s failed: %s (output=%q)", c.Name, c.Reason, c.Output))
+			}
+		}
 		a.recordLog(st, fmt.Sprintf("eval gate failed: suite=%s passed=%d/%d threshold=%.0f%%",
 			res.Suite, res.PassedCases, res.TotalCases, res.PassThreshold*100))
 		return fmt.Sprintf("eval gate failed: suite %s passed %d/%d (%.0f%% < %.0f%%)",
