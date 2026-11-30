@@ -339,7 +339,7 @@ func (h *Hub) ImportStatus(opts ImportStatusOptions) (*status.Bundle, error) {
 		AgentLogTail:        sb.AgentLogTail,
 		ImportedAt:          h.now().UTC().Format(time.RFC3339),
 	}
-	site.PendingBundles = filterPendingBundles(site.PendingBundles, sb.LastAppliedSequence)
+	site.PendingBundles = filterPendingBundles(site.PendingBundles, sb.LastAppliedSequence, sb.RolloutEvents)
 
 	if err := SaveState(h.StatePath, st); err != nil {
 		return nil, err
@@ -398,14 +398,38 @@ func readVerifiedStatusBundle(dirOrFile string, pub []byte) (*status.Bundle, err
 	return status.ReadVerifiedFile(dirOrFile, pub)
 }
 
-func filterPendingBundles(pending []ExportedBundle, appliedSeq uint64) []ExportedBundle {
-	var remaining []ExportedBundle
-	for _, b := range pending {
-		if b.Sequence > appliedSeq {
-			remaining = append(remaining, b)
+func filterPendingBundles(
+	pending []ExportedBundle,
+	appliedSeq uint64,
+	events []status.RolloutEvent,
+) []ExportedBundle {
+	terminalSeqs := make(map[uint64]struct{}, len(events))
+	for _, ev := range events {
+		if ev.Sequence > 0 && isTerminalOutcome(ev.Outcome) {
+			terminalSeqs[ev.Sequence] = struct{}{}
 		}
 	}
+
+	var remaining []ExportedBundle
+	for _, b := range pending {
+		if b.Sequence <= appliedSeq {
+			continue
+		}
+		if _, terminal := terminalSeqs[b.Sequence]; terminal {
+			continue
+		}
+		remaining = append(remaining, b)
+	}
 	return remaining
+}
+
+func isTerminalOutcome(outcome string) bool {
+	switch outcome {
+	case "rolled_back", "rollback_failed", "failed", "rejected":
+		return true
+	default:
+		return false
+	}
 }
 
 // WriteStatus formats desired vs actual state for all sites to w.
@@ -466,6 +490,7 @@ func writeSiteStatus(w io.Writer, site *SiteState) {
 			emptyDash(site.Actual.CurrentModelSHA256),
 			healthStr,
 		)
+		writeLatestRolloutFailure(w, site.Actual.RolloutEvents)
 	} else {
 		fmt.Fprintln(w, "  actual:  none")
 	}
@@ -479,6 +504,24 @@ func writeSiteStatus(w io.Writer, site *SiteState) {
 		pendingParts = append(pendingParts, fmt.Sprintf("%s(seq=%d)", b.BundleID, b.Sequence))
 	}
 	fmt.Fprintf(w, "  pending: %s\n", strings.Join(pendingParts, ", "))
+}
+
+func writeLatestRolloutFailure(w io.Writer, events []status.RolloutEvent) {
+	if len(events) == 0 {
+		return
+	}
+	latest := events[len(events)-1]
+	if latest.Outcome == "applied" {
+		return
+	}
+	line := latest.Outcome
+	if latest.Sequence > 0 {
+		line = fmt.Sprintf("seq=%d %s", latest.Sequence, line)
+	}
+	if latest.Reason != "" {
+		line += " (" + latest.Reason + ")"
+	}
+	fmt.Fprintf(w, "  rollout: %s\n", line)
 }
 
 func emptyDash(s string) string {

@@ -542,3 +542,152 @@ func slicesContains(items []string, target string) bool {
 	}
 	return false
 }
+
+func TestImportStatusClearsTerminalPendingBundlesAndDisplaysRollbackReason(t *testing.T) {
+	tmp := t.TempDir()
+	keys := generateTestKeys(t, tmp)
+	statePath := filepath.Join(tmp, "hub-state.json")
+
+	runner := &fakeRunner{
+		fn: func(_ string, args []string) (string, error) {
+			for i, a := range args {
+				if a == "--to" && i+1 < len(args) {
+					populateFakeCache(t, args[i+1])
+				}
+			}
+			return "", nil
+		},
+	}
+	hub := &Hub{
+		StatePath: statePath,
+		Runner:    runner,
+		Now:       func() time.Time { return time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC) },
+	}
+
+	const (
+		sysV1 = "/nix/store/1111-v1"
+		sysV2 = "/nix/store/2222-v2-broken"
+		sysV3 = "/nix/store/3333-v3-failed"
+		sysV4 = "/nix/store/4444-v4-rejected"
+		sysV5 = "/nix/store/5555-v5-inflight"
+	)
+
+	// Export seq 1 and seq 2.
+	for i, sys := range []string{sysV1, sysV2} {
+		if _, err := hub.Export(context.Background(), ExportOptions{
+			Site:        "site-a",
+			OutDir:      filepath.Join(tmp, "out", string(rune('a'+i))),
+			SystemPath:  sys,
+			Compression: "none",
+			HubKeyPath:  keys.hubKeyPath,
+			NixKeyPath:  keys.nixKeyPath,
+		}); err != nil {
+			t.Fatalf("Export %d: %v", i+1, err)
+		}
+	}
+
+	// Import signed rollback report: seq=1 applied, seq=2 rolled_back.
+	rbDir := filepath.Join(tmp, "status-rollback")
+	rbStatus := &status.Bundle{
+		SiteID:              "site-a",
+		LastAppliedSequence: 1,
+		CurrentSystem:       sysV1,
+		CurrentGeneration:   2,
+		Health:              status.Health{Healthy: true, Message: "ok"},
+		RolloutEvents: []status.RolloutEvent{
+			{Sequence: 1, BundleID: "site-a-seq-0001", TargetSystem: sysV1, Outcome: "applied"},
+			{
+				Sequence:     2,
+				BundleID:     "site-a-seq-0002",
+				TargetSystem: sysV2,
+				Outcome:      "rolled_back",
+				Reason:       "health check failed: context deadline exceeded",
+			},
+		},
+	}
+	if err := status.WriteSignedDir(rbDir, rbStatus, keys.sitePriv); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hub.ImportStatus(ImportStatusOptions{
+		Path:        rbDir,
+		SiteKeysDir: keys.siteKeysDir,
+	}); err != nil {
+		t.Fatalf("ImportStatus rollback: %v", err)
+	}
+
+	var textBuf bytes.Buffer
+	if err := hub.WriteStatus(&textBuf, false); err != nil {
+		t.Fatalf("WriteStatus text: %v", err)
+	}
+	textOut := textBuf.String()
+	for _, want := range []string{
+		"desired: seq=2 system=" + sysV2,
+		"actual:  seq=1 gen=2 system=" + sysV1 + " model=- health=healthy (ok)",
+		"rollout: seq=2 rolled_back (health check failed: context deadline exceeded)",
+		"pending: none",
+	} {
+		if !strings.Contains(textOut, want) {
+			t.Fatalf("status text missing %q:\n%s", want, textOut)
+		}
+	}
+
+	var jsonBuf bytes.Buffer
+	if err := hub.WriteStatus(&jsonBuf, true); err != nil {
+		t.Fatalf("WriteStatus json: %v", err)
+	}
+	var decoded HubState
+	if err := json.Unmarshal(jsonBuf.Bytes(), &decoded); err != nil {
+		t.Fatalf("unmarshal json status: %v", err)
+	}
+	site := decoded.Sites["site-a"]
+	if len(site.PendingBundles) != 0 {
+		t.Fatalf("expected 0 pending bundles after rollback, got %+v", site.PendingBundles)
+	}
+	if len(site.Actual.RolloutEvents) != 2 || site.Actual.RolloutEvents[1].Outcome != "rolled_back" {
+		t.Fatalf("expected full rollout_events in json, got %+v", site.Actual.RolloutEvents)
+	}
+
+	// Export seq 3, 4, 5 and verify failed/rejected clear 3 & 4 while keeping 5 pending.
+	for i, sys := range []string{sysV3, sysV4, sysV5} {
+		if _, err := hub.Export(context.Background(), ExportOptions{
+			Site:        "site-a",
+			OutDir:      filepath.Join(tmp, "out2", string(rune('a'+i))),
+			SystemPath:  sys,
+			Compression: "none",
+			HubKeyPath:  keys.hubKeyPath,
+			NixKeyPath:  keys.nixKeyPath,
+		}); err != nil {
+			t.Fatalf("Export extra %d: %v", i+3, err)
+		}
+	}
+	termDir := filepath.Join(tmp, "status-terminal")
+	termStatus := &status.Bundle{
+		SiteID:              "site-a",
+		LastAppliedSequence: 1,
+		CurrentSystem:       sysV1,
+		CurrentGeneration:   2,
+		Health:              status.Health{Healthy: true, Message: "ok"},
+		RolloutEvents: []status.RolloutEvent{
+			{Sequence: 3, BundleID: "site-a-seq-0003", Outcome: "failed", Reason: "import closure failed"},
+			{Sequence: 4, BundleID: "site-a-seq-0004", Outcome: "rejected", Reason: "invalid signature"},
+		},
+	}
+	if err := status.WriteSignedDir(termDir, termStatus, keys.sitePriv); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hub.ImportStatus(ImportStatusOptions{
+		Path:        termDir,
+		SiteKeysDir: keys.siteKeysDir,
+	}); err != nil {
+		t.Fatalf("ImportStatus terminal: %v", err)
+	}
+
+	st, err := LoadState(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending := st.Sites["site-a"].PendingBundles
+	if len(pending) != 1 || pending[0].Sequence != 5 {
+		t.Fatalf("expected only seq=5 to remain pending, got %+v", pending)
+	}
+}
