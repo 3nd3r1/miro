@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"io"
@@ -87,6 +88,8 @@ type Config struct {
 	HealthTimeout  time.Duration
 	HealthInterval time.Duration
 	InferenceUnit  string
+	HubPubKeyPath  string
+	SiteKeyPath    string
 }
 
 // Agent reconciles inbound air-gapped bundles on an offline site.
@@ -102,11 +105,13 @@ type verifiedCandidate struct {
 	manifest *bundle.Manifest
 }
 
-// Reconcile scans InboundDir, ignores incomplete bundles, reports rejected bundles,
-// applies valid unapplied bundles in sequence order, checks health, and writes status.
+// Reconcile scans InboundDir, ignores incomplete bundles, verifies hub signatures,
+// rejects bad or replayed bundles, applies valid unapplied bundles in sequence order,
+// checks health, and writes a signed status bundle.
 func (a *Agent) Reconcile(ctx context.Context) error {
-	if strings.TrimSpace(a.Cfg.SiteID) == "" {
-		return errors.New("site ID is required")
+	hubPub, sitePriv, err := a.loadConfigKeys()
+	if err != nil {
+		return err
 	}
 
 	st, err := LoadAgentState(a.Cfg.StatePath, a.Cfg.SiteID)
@@ -118,8 +123,50 @@ func (a *Agent) Reconcile(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	pruned := pruneRemovedCandidates(st, candidates)
 
-	valid, stateChanged := a.classifyCandidates(st, candidates)
+	valid, stateChanged := a.classifyCandidates(st, candidates, hubPub)
+	sortCandidates(valid)
+
+	appliedOrRejected, applyErr := a.processCandidates(ctx, st, valid)
+	stateChanged = stateChanged || appliedOrRejected
+
+	if !stateChanged {
+		if pruned {
+			return SaveAgentState(a.Cfg.StatePath, st)
+		}
+		return nil
+	}
+
+	health := a.waitForHealth(ctx)
+	if err := a.persistAndReport(st, health, sitePriv); err != nil {
+		return err
+	}
+	return applyErr
+}
+
+func (a *Agent) loadConfigKeys() (ed25519.PublicKey, ed25519.PrivateKey, error) {
+	if strings.TrimSpace(a.Cfg.SiteID) == "" {
+		return nil, nil, errors.New("site ID is required")
+	}
+	if strings.TrimSpace(a.Cfg.HubPubKeyPath) == "" {
+		return nil, nil, errors.New("hub public key (--hub-pub-key) is required")
+	}
+	if strings.TrimSpace(a.Cfg.SiteKeyPath) == "" {
+		return nil, nil, errors.New("site private key (--site-key) is required")
+	}
+	hubPub, err := bundle.ReadPublicKey(a.Cfg.HubPubKeyPath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("load hub public key: %w", err)
+	}
+	sitePriv, err := bundle.ReadPrivateKey(a.Cfg.SiteKeyPath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("load site private key: %w", err)
+	}
+	return hubPub, sitePriv, nil
+}
+
+func sortCandidates(valid []verifiedCandidate) {
 	slices.SortFunc(valid, func(x, y verifiedCandidate) int {
 		switch {
 		case x.manifest.Sequence < y.manifest.Sequence:
@@ -130,36 +177,64 @@ func (a *Agent) Reconcile(ctx context.Context) error {
 			return strings.Compare(x.manifest.BundleID, y.manifest.BundleID)
 		}
 	})
-
-	var applyErr error
-	for _, cand := range valid {
-		if cand.manifest.Sequence <= st.LastAppliedSequence {
-			continue
-		}
-		stateChanged = true
-		if err := a.applyBundle(ctx, st, cand); err != nil {
-			applyErr = err
-			break
-		}
-	}
-
-	if !stateChanged {
-		return nil
-	}
-
-	health := a.waitForHealth(ctx)
-	if err := a.persistAndReport(st, health); err != nil {
-		return err
-	}
-	return applyErr
 }
 
-func (a *Agent) classifyCandidates(st *AgentState, dirs []string) ([]verifiedCandidate, bool) {
+func pruneRemovedCandidates(st *AgentState, dirs []string) bool {
+	present := make(map[string]struct{}, len(dirs))
+	for _, d := range dirs {
+		present[filepath.Base(d)] = struct{}{}
+	}
+	pruned := false
+	for key := range st.ActiveApplied {
+		if _, ok := present[key]; !ok {
+			delete(st.ActiveApplied, key)
+			pruned = true
+		}
+	}
+	for key := range st.ReportedRejections {
+		if _, ok := present[key]; !ok {
+			delete(st.ReportedRejections, key)
+			pruned = true
+		}
+	}
+	return pruned
+}
+
+func (a *Agent) processCandidates(ctx context.Context, st *AgentState, valid []verifiedCandidate) (bool, error) {
+	changed := false
+	for _, cand := range valid {
+		key := filepath.Base(cand.dir)
+		if cand.manifest.Sequence <= st.LastAppliedSequence {
+			if st.ActiveApplied[key] == cand.manifest.BundleID {
+				continue
+			}
+			replayErr := fmt.Errorf("replayed or stale sequence %d <= last applied %d",
+				cand.manifest.Sequence, st.LastAppliedSequence)
+			if a.recordRejection(st, cand.dir, cand.manifest, replayErr) {
+				changed = true
+			}
+			continue
+		}
+
+		changed = true
+		if err := a.applyBundle(ctx, st, cand); err != nil {
+			return true, err
+		}
+		st.ActiveApplied[key] = cand.manifest.BundleID
+		delete(st.ReportedRejections, key)
+		if err := SaveAgentState(a.Cfg.StatePath, st); err != nil {
+			return true, err
+		}
+	}
+	return changed, nil
+}
+
+func (a *Agent) classifyCandidates(st *AgentState, dirs []string, hubPub ed25519.PublicKey) ([]verifiedCandidate, bool) {
 	var valid []verifiedCandidate
 	changed := false
 
 	for _, dir := range dirs {
-		m, err := bundle.Verify(dir, a.Cfg.SiteID)
+		m, err := bundle.VerifySigned(dir, a.Cfg.SiteID, hubPub)
 		if err == nil {
 			valid = append(valid, verifiedCandidate{dir: dir, manifest: m})
 			continue
@@ -168,28 +243,32 @@ func (a *Agent) classifyCandidates(st *AgentState, dirs []string) ([]verifiedCan
 			a.logf("deferring incomplete bundle %s: %v", filepath.Base(dir), err)
 			continue
 		}
-		if a.recordRejection(st, dir, err) {
+		if a.recordRejection(st, dir, nil, err) {
 			changed = true
 		}
 	}
 	return valid, changed
 }
 
-func (a *Agent) recordRejection(st *AgentState, dir string, verifyErr error) bool {
+func (a *Agent) recordRejection(st *AgentState, dir string, verified *bundle.Manifest, verifyErr error) bool {
 	key := filepath.Base(dir)
-	reason := verifyErr.Error()
-	if st.ReportedRejections[key] == reason {
-		return false
-	}
-
 	var seq uint64
 	bundleID := key
-	if m, err := bundle.ReadManifest(filepath.Join(dir, bundle.ManifestFile)); err == nil {
+	if verified != nil {
+		seq = verified.Sequence
+		bundleID = verified.BundleID
+	} else if m, err := bundle.ReadManifest(filepath.Join(dir, bundle.ManifestFile)); err == nil {
 		seq = m.Sequence
 		bundleID = m.BundleID
 	}
 
-	st.ReportedRejections[key] = reason
+	reason := verifyErr.Error()
+	dedupVal := bundleID + "|" + reason
+	if st.ReportedRejections[key] == dedupVal {
+		return false
+	}
+
+	st.ReportedRejections[key] = dedupVal
 	msg := fmt.Sprintf("rejected bundle %s: %s", bundleID, reason)
 	a.logf("%s", msg)
 	st.appendLog(msg)
@@ -278,7 +357,6 @@ func (a *Agent) importClosure(ctx context.Context, bundleDir string, m *bundle.M
 		"nix",
 		"--extra-experimental-features", "nix-command",
 		"copy",
-		"--no-check-sigs",
 		"--from", cacheURI,
 		m.TargetSystem,
 	)
@@ -339,7 +417,7 @@ func (a *Agent) waitForHealth(ctx context.Context) status.Health {
 	}
 }
 
-func (a *Agent) persistAndReport(st *AgentState, health status.Health) error {
+func (a *Agent) persistAndReport(st *AgentState, health status.Health, sitePriv ed25519.PrivateKey) error {
 	if st.CurrentSystem == "" {
 		curSys, curGen := inspectSystemProfile(a.Cfg.SystemProfile, "")
 		st.CurrentSystem = curSys
@@ -358,7 +436,7 @@ func (a *Agent) persistAndReport(st *AgentState, health status.Health) error {
 		RolloutEvents:       st.RolloutEvents,
 		AgentLogTail:        st.AgentLogTail,
 	}
-	return status.WriteDir(a.Cfg.StatusOutDir, sb)
+	return status.WriteSignedDir(a.Cfg.StatusOutDir, sb, sitePriv)
 }
 
 func (a *Agent) recordFailure(st *AgentState, m *bundle.Manifest, modelSHA, reason string) {

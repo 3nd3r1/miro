@@ -67,6 +67,8 @@ func runReconcile(
 	healthTimeout := fs.Duration("health-timeout", 60*time.Second, "timeout waiting for inference health")
 	healthInterval := fs.Duration("health-interval", time.Second, "poll interval for inference health")
 	inferenceUnit := fs.String("inference-unit", "llama-cpp.service", "systemd unit to ensure started after switch")
+	hubPubKey := fs.String("hub-pub-key", os.Getenv("MIRO_HUB_PUB_KEY"), "path to trusted hub ed25519 public key PEM")
+	siteKey := fs.String("site-key", os.Getenv("MIRO_SITE_KEY"), "path to site ed25519 private key PEM")
 
 	if err := fs.Parse(args); err != nil {
 		return 1
@@ -88,6 +90,8 @@ func runReconcile(
 			HealthTimeout:  *healthTimeout,
 			HealthInterval: *healthInterval,
 			InferenceUnit:  *inferenceUnit,
+			HubPubKeyPath:  *hubPubKey,
+			SiteKeyPath:    *siteKey,
 		},
 		Runner: runner,
 		Health: health,

@@ -26,6 +26,7 @@ type AgentState struct {
 	RolloutEvents       []status.RolloutEvent `json:"rollout_events,omitempty"`
 	AgentLogTail        []string              `json:"agent_log_tail,omitempty"`
 	ReportedRejections  map[string]string     `json:"reported_rejections,omitempty"`
+	ActiveApplied       map[string]string     `json:"active_applied,omitempty"`
 }
 
 // LoadAgentState loads persisted AgentState from path, or returns a new state if not found.
@@ -36,6 +37,7 @@ func LoadAgentState(path, siteID string) (*AgentState, error) {
 			return &AgentState{
 				SiteID:             siteID,
 				ReportedRejections: make(map[string]string),
+				ActiveApplied:      make(map[string]string),
 			}, nil
 		}
 		return nil, fmt.Errorf("read agent state: %w", err)
@@ -50,6 +52,9 @@ func LoadAgentState(path, siteID string) (*AgentState, error) {
 	}
 	if st.ReportedRejections == nil {
 		st.ReportedRejections = make(map[string]string)
+	}
+	if st.ActiveApplied == nil {
+		st.ActiveApplied = make(map[string]string)
 	}
 	return &st, nil
 }

@@ -3,11 +3,14 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -44,12 +47,65 @@ func (f *fakeHealth) Check(_ context.Context, _ string) error {
 	return nil
 }
 
+type agentTestKeys struct {
+	hubPub      ed25519.PublicKey
+	hubPriv     ed25519.PrivateKey
+	hubPubPath  string
+	sitePub     ed25519.PublicKey
+	sitePriv    ed25519.PrivateKey
+	siteKeyPath string
+	roguePriv   ed25519.PrivateKey
+}
+
+func generateAgentTestKeys(t *testing.T, dir string) agentTestKeys {
+	t.Helper()
+	hubPub, hubPriv, err := bundle.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sitePub, sitePriv, err := bundle.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, roguePriv, err := bundle.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	keysDir := filepath.Join(dir, "keys")
+	hubPubPath := filepath.Join(keysDir, "hub.pub")
+	siteKeyPath := filepath.Join(keysDir, "site-a.key")
+	if err := bundle.WritePublicKey(hubPubPath, hubPub); err != nil {
+		t.Fatal(err)
+	}
+	if err := bundle.WritePrivateKey(siteKeyPath, sitePriv); err != nil {
+		t.Fatal(err)
+	}
+
+	return agentTestKeys{
+		hubPub:      hubPub,
+		hubPriv:     hubPriv,
+		hubPubPath:  hubPubPath,
+		sitePub:     sitePub,
+		sitePriv:    sitePriv,
+		siteKeyPath: siteKeyPath,
+		roguePriv:   roguePriv,
+	}
+}
+
 func sha256Hex(b []byte) string {
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
 }
 
-func writeTestBundle(t *testing.T, dir, siteID string, seq uint64, targetSystem string, modelData []byte) string {
+func writeTestBundle(
+	t *testing.T,
+	dir, siteID string,
+	seq uint64,
+	targetSystem string,
+	modelData []byte,
+	signKey ed25519.PrivateKey,
+) string {
 	t.Helper()
 	modelSum := sha256Hex(modelData)
 
@@ -78,7 +134,7 @@ func writeTestBundle(t *testing.T, dir, siteID string, seq uint64, targetSystem 
 	}
 
 	m := &bundle.Manifest{
-		BundleID:     siteID + "-seq-" + string(rune('0'+seq)),
+		BundleID:     fmt.Sprintf("%s-seq-%d", siteID, seq),
 		SiteID:       siteID,
 		Sequence:     seq,
 		TargetSystem: targetSystem,
@@ -87,19 +143,24 @@ func writeTestBundle(t *testing.T, dir, siteID string, seq uint64, targetSystem 
 		},
 		CacheFiles: cacheFiles,
 	}
-	if err := bundle.WriteManifest(filepath.Join(dir, bundle.ManifestFile), m); err != nil {
-		t.Fatal(err)
+	if signKey != nil {
+		if err := bundle.WriteSignedManifest(dir, m, signKey); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		if err := bundle.WriteManifest(filepath.Join(dir, bundle.ManifestFile), m); err != nil {
+			t.Fatal(err)
+		}
 	}
 	return modelSum
 }
 
 func setupProfileSymlink(t *testing.T, profileDir, targetSystem string, gen int) {
 	t.Helper()
-	// Create a fake store path directory so EvalSymlinks resolves it cleanly.
 	if err := os.MkdirAll(targetSystem, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	genLink := filepath.Join(profileDir, "system-"+string(rune('0'+gen))+"-link")
+	genLink := filepath.Join(profileDir, fmt.Sprintf("system-%d-link", gen))
 	_ = os.Remove(genLink)
 	if err := os.Symlink(targetSystem, genLink); err != nil {
 		t.Fatal(err)
@@ -113,6 +174,7 @@ func setupProfileSymlink(t *testing.T, profileDir, targetSystem string, gen int)
 
 func TestAgentPartialDeferralThenApplyAndIdempotentRerun(t *testing.T) {
 	tmp := t.TempDir()
+	keys := generateAgentTestKeys(t, tmp)
 	inboundDir := filepath.Join(tmp, "inbound")
 	statusOutDir := filepath.Join(tmp, "status-out")
 	statePath := filepath.Join(tmp, "agent-state.json")
@@ -125,7 +187,7 @@ func TestAgentPartialDeferralThenApplyAndIdempotentRerun(t *testing.T) {
 	targetSystem := filepath.Join(tmp, "nix-store-sys-v2")
 	bundleDir := filepath.Join(inboundDir, "site-a-seq-1")
 	modelBytes := []byte("gguf-weights-payload-v2")
-	modelSum := writeTestBundle(t, bundleDir, "site-a", 1, targetSystem, modelBytes)
+	modelSum := writeTestBundle(t, bundleDir, "site-a", 1, targetSystem, modelBytes, keys.hubPriv)
 
 	// Simulate an incomplete copy by truncating the model file in the inbound bundle.
 	modelInBundle := filepath.Join(bundleDir, bundle.ModelsDir, modelSum)
@@ -135,7 +197,7 @@ func TestAgentPartialDeferralThenApplyAndIdempotentRerun(t *testing.T) {
 
 	profilePath := filepath.Join(profileDir, "system")
 	runner := &fakeRunner{
-		fn: func(name string, args []string) (string, error) {
+		fn: func(name string, _ []string) (string, error) {
 			if name == "nix-env" {
 				setupProfileSymlink(t, profileDir, targetSystem, 2)
 			}
@@ -157,6 +219,8 @@ func TestAgentPartialDeferralThenApplyAndIdempotentRerun(t *testing.T) {
 			HealthTimeout:  2 * time.Second,
 			HealthInterval: 5 * time.Millisecond,
 			InferenceUnit:  "llama-cpp.service",
+			HubPubKeyPath:  keys.hubPubPath,
+			SiteKeyPath:    keys.siteKeyPath,
 		},
 		Runner: runner,
 		Health: health,
@@ -182,7 +246,7 @@ func TestAgentPartialDeferralThenApplyAndIdempotentRerun(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Run 2: complete bundle should be installed, imported, activated, health-checked, and reported.
+	// Run 2: complete signed bundle should be installed, imported without --no-check-sigs, activated, and reported.
 	if err := agent.Reconcile(context.Background()); err != nil {
 		t.Fatalf("Reconcile complete: %v", err)
 	}
@@ -194,6 +258,9 @@ func TestAgentPartialDeferralThenApplyAndIdempotentRerun(t *testing.T) {
 		runner.calls[3][0] != "systemctl" {
 		t.Fatalf("unexpected command sequence: %v", runner.calls)
 	}
+	if slices.Contains(runner.calls[0], "--no-check-sigs") {
+		t.Fatalf("nix copy must not disable signature checks: %v", runner.calls[0])
+	}
 
 	// Verify model was copied atomically into modelsDir/<sha256>.
 	gotModelBytes, err := os.ReadFile(filepath.Join(modelsDir, modelSum))
@@ -204,10 +271,10 @@ func TestAgentPartialDeferralThenApplyAndIdempotentRerun(t *testing.T) {
 		t.Fatalf("installed model mismatch")
 	}
 
-	// Verify status bundle was emitted cleanly.
-	sb, err := status.ReadDir(statusOutDir)
+	// Verify signed status bundle was emitted cleanly and validates against sitePub.
+	sb, err := status.ReadVerifiedDir(statusOutDir, keys.sitePub)
 	if err != nil {
-		t.Fatalf("status.ReadDir: %v", err)
+		t.Fatalf("status.ReadVerifiedDir: %v", err)
 	}
 	if sb.SiteID != "site-a" || sb.LastAppliedSequence != 1 || sb.CurrentGeneration != 2 ||
 		sb.CurrentSystem != targetSystem || sb.CurrentModelSHA256 != modelSum || !sb.Health.Healthy {
@@ -220,7 +287,7 @@ func TestAgentPartialDeferralThenApplyAndIdempotentRerun(t *testing.T) {
 		t.Fatalf("expected non-empty agent log tail")
 	}
 
-	// Run 3: re-running with the same bundle still in inbound/ must be a no-op.
+	// Run 3: re-running with the same applied bundle still in inbound/ must be a no-op.
 	callsBefore := len(runner.calls)
 	if err := agent.Reconcile(context.Background()); err != nil {
 		t.Fatalf("Reconcile rerun: %v", err)
@@ -228,20 +295,153 @@ func TestAgentPartialDeferralThenApplyAndIdempotentRerun(t *testing.T) {
 	if len(runner.calls) != callsBefore {
 		t.Fatalf("expected idempotent rerun with no new commands, got %v", runner.calls[callsBefore:])
 	}
+	sbAfter, err := status.ReadVerifiedDir(statusOutDir, keys.sitePub)
+	if err != nil {
+		t.Fatalf("status.ReadVerifiedDir rerun: %v", err)
+	}
+	if len(sbAfter.RolloutEvents) != 1 {
+		t.Fatalf("expected no replay rejection for already-applied bundle, got %+v", sbAfter.RolloutEvents)
+	}
 }
 
-func TestAgentWrongSiteRejectionReported(t *testing.T) {
+func TestAgentSignatureRejectionsReported(t *testing.T) {
+	cases := []struct {
+		name       string
+		setup      func(t *testing.T, dir string, keys agentTestKeys)
+		wantReason string
+	}{
+		{
+			name: "unsigned bundle",
+			setup: func(t *testing.T, dir string, _ agentTestKeys) {
+				writeTestBundle(t, dir, "site-a", 1, "/nix/store/sys-unsigned", []byte("model-u"), nil)
+			},
+			wantReason: "unsigned payload",
+		},
+		{
+			name: "tampered manifest bad signature",
+			setup: func(t *testing.T, dir string, keys agentTestKeys) {
+				writeTestBundle(t, dir, "site-a", 1, "/nix/store/sys-tampered", []byte("model-t"), keys.hubPriv)
+				p := filepath.Join(dir, bundle.ManifestFile)
+				data, err := os.ReadFile(p)
+				if err != nil {
+					t.Fatal(err)
+				}
+				tampered := bytes.Replace(data, []byte("sys-tampered"), []byte("sys-forged00"), 1)
+				if err := os.WriteFile(p, tampered, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantReason: "invalid signature",
+		},
+		{
+			name: "unknown hub key",
+			setup: func(t *testing.T, dir string, keys agentTestKeys) {
+				writeTestBundle(t, dir, "site-a", 1, "/nix/store/sys-rogue", []byte("model-r"), keys.roguePriv)
+			},
+			wantReason: "unknown signing key",
+		},
+		{
+			name: "wrong site id",
+			setup: func(t *testing.T, dir string, keys agentTestKeys) {
+				writeTestBundle(t, dir, "site-b", 1, "/nix/store/sys-b", []byte("model-b"), keys.hubPriv)
+			},
+			wantReason: "site mismatch",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			keys := generateAgentTestKeys(t, tmp)
+			inboundDir := filepath.Join(tmp, "inbound")
+			statusOutDir := filepath.Join(tmp, "status-out")
+			statePath := filepath.Join(tmp, "agent-state.json")
+			modelsDir := filepath.Join(tmp, "models")
+
+			tc.setup(t, filepath.Join(inboundDir, "candidate-1"), keys)
+
+			runner := &fakeRunner{}
+			agent := &Agent{
+				Cfg: Config{
+					SiteID:         "site-a",
+					InboundDir:     inboundDir,
+					StatusOutDir:   statusOutDir,
+					StatePath:      statePath,
+					ModelsDir:      modelsDir,
+					SystemProfile:  filepath.Join(tmp, "missing-profile"),
+					HealthURL:      "http://127.0.0.1:8080/health",
+					HealthTimeout:  100 * time.Millisecond,
+					HealthInterval: 5 * time.Millisecond,
+					HubPubKeyPath:  keys.hubPubPath,
+					SiteKeyPath:    keys.siteKeyPath,
+				},
+				Runner: runner,
+				Health: &fakeHealth{},
+			}
+
+			if err := agent.Reconcile(context.Background()); err != nil {
+				t.Fatalf("Reconcile: %v", err)
+			}
+			if len(runner.calls) != 0 {
+				t.Fatalf("expected 0 commands on rejected bundle, got %v", runner.calls)
+			}
+			if _, err := os.Stat(modelsDir); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected no models installed on rejected bundle, stat err=%v", err)
+			}
+
+			sb, err := status.ReadVerifiedDir(statusOutDir, keys.sitePub)
+			if err != nil {
+				t.Fatalf("status.ReadVerifiedDir: %v", err)
+			}
+			if sb.LastAppliedSequence != 0 {
+				t.Fatalf("expected sequence 0, got %d", sb.LastAppliedSequence)
+			}
+			if len(sb.RolloutEvents) != 1 || sb.RolloutEvents[0].Outcome != "rejected" {
+				t.Fatalf("expected 1 rejected event, got %+v", sb.RolloutEvents)
+			}
+			if !strings.Contains(sb.RolloutEvents[0].Reason, tc.wantReason) {
+				t.Fatalf("expected reason containing %q, got %q", tc.wantReason, sb.RolloutEvents[0].Reason)
+			}
+
+			// Re-running should not duplicate the same rejection event.
+			if err := agent.Reconcile(context.Background()); err != nil {
+				t.Fatalf("Reconcile second pass: %v", err)
+			}
+			sb2, err := status.ReadVerifiedDir(statusOutDir, keys.sitePub)
+			if err != nil {
+				t.Fatalf("status.ReadVerifiedDir second pass: %v", err)
+			}
+			if len(sb2.RolloutEvents) != 1 {
+				t.Fatalf("expected no duplicate rejection events, got %+v", sb2.RolloutEvents)
+			}
+		})
+	}
+}
+
+func TestAgentReplayRejectionReported(t *testing.T) {
 	tmp := t.TempDir()
+	keys := generateAgentTestKeys(t, tmp)
 	inboundDir := filepath.Join(tmp, "inbound")
 	statusOutDir := filepath.Join(tmp, "status-out")
 	statePath := filepath.Join(tmp, "agent-state.json")
 	modelsDir := filepath.Join(tmp, "models")
+	profileDir := filepath.Join(tmp, "profiles")
+	if err := os.MkdirAll(profileDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
 
-	// Drop a valid bundle addressed to site-b into site-a's inbound dir.
-	bundleDir := filepath.Join(inboundDir, "site-b-seq-1")
-	writeTestBundle(t, bundleDir, "site-b", 1, "/nix/store/sys-b", []byte("model-b"))
+	sysV2 := filepath.Join(tmp, "nix-store-v2")
+	sysV1 := filepath.Join(tmp, "nix-store-v1")
+	writeTestBundle(t, filepath.Join(inboundDir, "site-a-seq-2"), "site-a", 2, sysV2, []byte("model-v2"), keys.hubPriv)
 
-	runner := &fakeRunner{}
+	runner := &fakeRunner{
+		fn: func(name string, _ []string) (string, error) {
+			if name == "nix-env" {
+				setupProfileSymlink(t, profileDir, sysV2, 2)
+			}
+			return "", nil
+		},
+	}
 	agent := &Agent{
 		Cfg: Config{
 			SiteID:         "site-a",
@@ -249,51 +449,52 @@ func TestAgentWrongSiteRejectionReported(t *testing.T) {
 			StatusOutDir:   statusOutDir,
 			StatePath:      statePath,
 			ModelsDir:      modelsDir,
-			SystemProfile:  filepath.Join(tmp, "missing-profile"),
+			SystemProfile:  filepath.Join(profileDir, "system"),
 			HealthURL:      "http://127.0.0.1:8080/health",
 			HealthTimeout:  100 * time.Millisecond,
 			HealthInterval: 5 * time.Millisecond,
+			HubPubKeyPath:  keys.hubPubPath,
+			SiteKeyPath:    keys.siteKeyPath,
 		},
 		Runner: runner,
 		Health: &fakeHealth{},
 	}
 
+	// Apply seq=2 first.
 	if err := agent.Reconcile(context.Background()); err != nil {
-		t.Fatalf("Reconcile wrong-site: %v", err)
+		t.Fatalf("Reconcile seq=2: %v", err)
 	}
-	if len(runner.calls) != 0 {
-		t.Fatalf("expected 0 commands for wrong-site bundle, got %v", runner.calls)
+	callsAfterApply := len(runner.calls)
+
+	// Drop an older seq=1 bundle alongside seq=2 (replay attack).
+	writeTestBundle(t, filepath.Join(inboundDir, "site-a-seq-1"), "site-a", 1, sysV1, []byte("model-v1"), keys.hubPriv)
+
+	if err := agent.Reconcile(context.Background()); err != nil {
+		t.Fatalf("Reconcile replay: %v", err)
+	}
+	if len(runner.calls) != callsAfterApply {
+		t.Fatalf("expected 0 new commands on replayed bundle, got %v", runner.calls[callsAfterApply:])
 	}
 
-	sb, err := status.ReadDir(statusOutDir)
+	sb, err := status.ReadVerifiedDir(statusOutDir, keys.sitePub)
 	if err != nil {
-		t.Fatalf("status.ReadDir: %v", err)
+		t.Fatalf("status.ReadVerifiedDir: %v", err)
 	}
-	if sb.LastAppliedSequence != 0 {
-		t.Fatalf("expected sequence 0 after rejection, got %d", sb.LastAppliedSequence)
+	if sb.LastAppliedSequence != 2 || sb.CurrentSystem != sysV2 {
+		t.Fatalf("replayed bundle mutated state: %+v", sb)
 	}
-	if len(sb.RolloutEvents) != 1 || sb.RolloutEvents[0].Outcome != "rejected" {
-		t.Fatalf("expected 1 rejected rollout event, got %+v", sb.RolloutEvents)
+	if len(sb.RolloutEvents) != 2 {
+		t.Fatalf("expected 2 events (applied + rejected), got %+v", sb.RolloutEvents)
 	}
-	if !strings.Contains(sb.RolloutEvents[0].Reason, "site mismatch") {
-		t.Fatalf("expected site mismatch reason, got %q", sb.RolloutEvents[0].Reason)
-	}
-
-	// Re-running should not duplicate the same rejection event.
-	if err := agent.Reconcile(context.Background()); err != nil {
-		t.Fatalf("Reconcile second pass: %v", err)
-	}
-	sb2, err := status.ReadDir(statusOutDir)
-	if err != nil {
-		t.Fatalf("status.ReadDir second pass: %v", err)
-	}
-	if len(sb2.RolloutEvents) != 1 {
-		t.Fatalf("expected no duplicate rejection events, got %+v", sb2.RolloutEvents)
+	ev := sb.RolloutEvents[1]
+	if ev.Outcome != "rejected" || ev.Sequence != 1 || !strings.Contains(ev.Reason, "replayed or stale sequence") {
+		t.Fatalf("unexpected replay rejection event: %+v", ev)
 	}
 }
 
 func TestAgentCLIReconcileFlatInbound(t *testing.T) {
 	tmp := t.TempDir()
+	keys := generateAgentTestKeys(t, tmp)
 	inboundDir := filepath.Join(tmp, "inbound")
 	statusOutDir := filepath.Join(tmp, "status-out")
 	statePath := filepath.Join(tmp, "state.json")
@@ -304,7 +505,7 @@ func TestAgentCLIReconcileFlatInbound(t *testing.T) {
 	}
 
 	targetSystem := filepath.Join(tmp, "nix-store-flat-v1")
-	writeTestBundle(t, inboundDir, "site-a", 1, targetSystem, []byte("flat-model"))
+	writeTestBundle(t, inboundDir, "site-a", 1, targetSystem, []byte("flat-model"), keys.hubPriv)
 
 	runner := &fakeRunner{
 		fn: func(name string, _ []string) (string, error) {
@@ -329,6 +530,8 @@ func TestAgentCLIReconcileFlatInbound(t *testing.T) {
 			"--health-timeout", "50ms",
 			"--health-interval", "5ms",
 			"--inference-unit", "",
+			"--hub-pub-key", keys.hubPubPath,
+			"--site-key", keys.siteKeyPath,
 		},
 		runner,
 		&fakeHealth{},
@@ -339,9 +542,9 @@ func TestAgentCLIReconcileFlatInbound(t *testing.T) {
 		t.Fatalf("reconcile CLI failed (%d): %s", code, stderr.String())
 	}
 
-	sb, err := status.ReadDir(statusOutDir)
+	sb, err := status.ReadVerifiedDir(statusOutDir, keys.sitePub)
 	if err != nil {
-		t.Fatalf("status.ReadDir: %v", err)
+		t.Fatalf("status.ReadVerifiedDir: %v", err)
 	}
 	if sb.LastAppliedSequence != 1 || sb.CurrentSystem != targetSystem || !sb.Health.Healthy {
 		t.Fatalf("unexpected flat status: %+v", sb)
