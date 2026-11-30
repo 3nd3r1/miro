@@ -1,0 +1,12 @@
+{
+  "name": "failing-gate",
+  "pass_threshold": 1.0,
+  "cases": [
+    {
+      "name": "impossible-token",
+      "prompt": "Reply with the single word: PONG",
+      "contains": "MIRO_IMPOSSIBLE_EXPECTED_TOKEN_9999",
+      "max_tokens": 16
+    }
+  ]
+}

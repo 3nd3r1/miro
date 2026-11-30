@@ -1,0 +1,19 @@
+{
+  "name": "basic-smoke",
+  "pass_threshold": 1.0,
+  "cases": [
+    {
+      "name": "ping-pong",
+      "prompt": "Reply with the single word: PONG",
+      "contains": "PONG",
+      "case_insensitive": true,
+      "max_tokens": 16
+    },
+    {
+      "name": "simple-math",
+      "prompt": "What is 2 + 2? Reply with just the number.",
+      "regex": "\\b4\\b",
+      "max_tokens": 16
+    }
+  ]
+}
