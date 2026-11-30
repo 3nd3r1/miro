@@ -134,7 +134,7 @@ func (a *Agent) Reconcile(ctx context.Context) error {
 	valid, classifiedChanged := a.classifyCandidates(st, candidates, hubPub)
 	sortCandidates(valid)
 
-	processedChanged, applyErr := a.processCandidates(ctx, st, valid)
+	processedChanged, processedHealth, applyErr := a.processCandidates(ctx, st, valid)
 	stateChanged := recovered || classifiedChanged || processedChanged
 
 	if !stateChanged {
@@ -144,8 +144,13 @@ func (a *Agent) Reconcile(ctx context.Context) error {
 		return nil
 	}
 
-	health := recoveredHealth
-	if !recovered || processedChanged || classifiedChanged {
+	var health status.Health
+	switch {
+	case processedHealth != nil:
+		health = *processedHealth
+	case recovered:
+		health = recoveredHealth
+	default:
 		health = a.waitForHealth(ctx)
 	}
 	if err := a.persistAndReport(st, health, sitePriv); err != nil {
@@ -205,8 +210,9 @@ func pruneRemovedCandidates(st *AgentState, dirs []string) bool {
 	return pruned
 }
 
-func (a *Agent) processCandidates(ctx context.Context, st *AgentState, valid []verifiedCandidate) (bool, error) {
+func (a *Agent) processCandidates(ctx context.Context, st *AgentState, valid []verifiedCandidate) (bool, *status.Health, error) {
 	changed := false
+	var lastHealth *status.Health
 	for _, cand := range valid {
 		key := filepath.Base(cand.dir)
 		if cand.manifest.Sequence <= st.LastAppliedSequence {
@@ -225,14 +231,18 @@ func (a *Agent) processCandidates(ctx context.Context, st *AgentState, valid []v
 		}
 
 		changed = true
-		if err := a.applyBundle(ctx, st, cand); err != nil {
-			return true, err
+		h, err := a.applyBundle(ctx, st, cand)
+		if h != nil {
+			lastHealth = h
+		}
+		if err != nil {
+			return true, lastHealth, err
 		}
 		if err := SaveAgentState(a.Cfg.StatePath, st); err != nil {
-			return true, err
+			return true, lastHealth, err
 		}
 	}
-	return changed, nil
+	return changed, lastHealth, nil
 }
 
 func (a *Agent) classifyCandidates(st *AgentState, dirs []string, hubPub ed25519.PublicKey) ([]verifiedCandidate, bool) {
@@ -452,35 +462,54 @@ func resolveSymlinkPath(path string) string {
 	return ""
 }
 
-func (a *Agent) applyBundle(ctx context.Context, st *AgentState, cand verifiedCandidate) error {
+func (a *Agent) applyBundle(ctx context.Context, st *AgentState, cand verifiedCandidate) (*status.Health, error) {
 	m := cand.manifest
+	key := filepath.Base(cand.dir)
 	a.recordLog(st, fmt.Sprintf("applying bundle %s (seq=%d system=%s)", m.BundleID, m.Sequence, m.TargetSystem))
 
 	modelSHA, err := a.installModels(cand.dir, m.Models)
 	if err != nil {
+		st.FailedBundles[key] = m.BundleID
 		a.recordFailure(st, m, modelSHA, fmt.Sprintf("install models: %v", err))
-		return err
+		return nil, err
 	}
 
 	if err := a.importClosure(ctx, cand.dir, m); err != nil {
+		st.FailedBundles[key] = m.BundleID
 		a.recordFailure(st, m, modelSHA, fmt.Sprintf("import closure: %v", err))
-		return err
+		return nil, err
 	}
 
 	pr, err := a.beginPendingRollout(st, cand, modelSHA)
 	if err != nil {
 		a.recordFailure(st, m, modelSHA, fmt.Sprintf("persist pending rollout: %v", err))
-		return err
+		return nil, err
 	}
 
 	if err := a.activateSystem(ctx, m.TargetSystem); err != nil {
-		st.PendingRollout = nil
-		a.recordFailure(st, m, modelSHA, fmt.Sprintf("activate system: %v", err))
-		return err
+		return a.rollbackAfterFailure(ctx, st, pr, fmt.Sprintf("activate system: %v", err))
+	}
+
+	health := a.waitForHealth(ctx)
+	if !health.Healthy {
+		return a.rollbackAfterFailure(ctx, st, pr, fmt.Sprintf("health check failed: %s", health.Message))
 	}
 
 	a.commitPendingRollout(st, pr, "")
-	return nil
+	return &health, nil
+}
+
+func (a *Agent) rollbackAfterFailure(
+	ctx context.Context,
+	st *AgentState,
+	pr *PendingRollout,
+	reason string,
+) (*status.Health, error) {
+	recoveryHealth := a.rollbackPendingRollout(ctx, st, pr, reason)
+	if !recoveryHealth.Healthy {
+		return &recoveryHealth, fmt.Errorf("rollback failed after %s: %s", reason, recoveryHealth.Message)
+	}
+	return &recoveryHealth, nil
 }
 
 func (a *Agent) installModels(bundleDir string, models []bundle.ModelArtifact) (string, error) {
