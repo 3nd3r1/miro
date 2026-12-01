@@ -1,0 +1,366 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Miro Fleet Dashboard</title>
+  <style>
+    :root {
+      --bg: #0f1419;
+      --surface: #171e26;
+      --surface-alt: #1d2630;
+      --border: #2a3542;
+      --text: #e6edf3;
+      --muted: #8b9bb0;
+      --ok: #2ea043;
+      --ok-bg: rgba(46, 160, 67, 0.16);
+      --warn: #d29922;
+      --warn-bg: rgba(210, 153, 34, 0.16);
+      --bad: #f85149;
+      --bad-bg: rgba(248, 81, 73, 0.16);
+      --muted-bg: rgba(139, 155, 176, 0.16);
+      --accent: #58a6ff;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 24px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      line-height: 1.45;
+    }
+    .container { max-width: 1180px; margin: 0 auto; }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 12px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 16px;
+      margin-bottom: 20px;
+    }
+    header h1 { margin: 0; font-size: 1.45rem; letter-spacing: 0.02em; }
+    .meta { color: var(--muted); font-size: 0.85rem; font-family: var(--mono); }
+    .summary {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 12px;
+      margin-bottom: 24px;
+    }
+    .stat {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 14px;
+    }
+    .stat-label { color: var(--muted); font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.06em; }
+    .stat-value { font-size: 1.5rem; font-weight: 600; margin-top: 4px; font-family: var(--mono); }
+    .empty {
+      background: var(--surface);
+      border: 1px dashed var(--border);
+      border-radius: 8px;
+      padding: 32px;
+      text-align: center;
+      color: var(--muted);
+    }
+    .sites { display: grid; gap: 18px; }
+    .site-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 18px 20px;
+    }
+    .site-header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 14px;
+    }
+    .site-title { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .site-title h2 { margin: 0; font-size: 1.2rem; font-family: var(--mono); }
+    .badges { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .badge {
+      display: inline-block;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      font-family: var(--mono);
+      border: 1px solid transparent;
+    }
+    .badge-ok { color: var(--ok); background: var(--ok-bg); border-color: rgba(46, 160, 67, 0.35); }
+    .badge-warn { color: var(--warn); background: var(--warn-bg); border-color: rgba(210, 153, 34, 0.35); }
+    .badge-bad { color: var(--bad); background: var(--bad-bg); border-color: rgba(248, 81, 73, 0.35); }
+    .badge-muted { color: var(--muted); background: var(--muted-bg); border-color: rgba(139, 155, 176, 0.35); }
+    .grid-two {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 14px;
+      margin-bottom: 14px;
+    }
+    .panel {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 14px;
+    }
+    .panel h3 {
+      margin: 0 0 8px 0;
+      font-size: 0.82rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+    }
+    dl { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; font-size: 0.88rem; }
+    dt { color: var(--muted); white-space: nowrap; }
+    dd { margin: 0; overflow-wrap: anywhere; }
+    code {
+      font-family: var(--mono);
+      font-size: 0.82rem;
+      overflow-wrap: anywhere;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.84rem;
+      margin-top: 6px;
+    }
+    th, td {
+      text-align: left;
+      padding: 6px 8px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th { color: var(--muted); font-weight: 600; font-size: 0.76rem; text-transform: uppercase; letter-spacing: 0.05em; }
+    tr:last-child td { border-bottom: none; }
+    .section { margin-top: 14px; }
+    details {
+      margin-top: 10px;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 12px;
+    }
+    summary { cursor: pointer; font-size: 0.84rem; color: var(--muted); font-weight: 600; }
+    pre.log-tail {
+      margin: 10px 0 2px 0;
+      padding: 10px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      overflow-x: auto;
+      white-space: pre-wrap;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    footer {
+      margin-top: 24px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 0.8rem;
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>Miro Fleet Dashboard</h1>
+      <div class="meta">state: {{.StatePath}} &middot; rendered: {{.RenderedAt}} &middot; <a href="/api/status">JSON</a></div>
+    </header>
+
+    <section class="summary" aria-label="Fleet summary">
+      <div class="stat">
+        <div class="stat-label">Sites</div>
+        <div class="stat-value">{{.Summary.TotalSites}}</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">In Sync</div>
+        <div class="stat-value">{{.Summary.InSync}}</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Healthy</div>
+        <div class="stat-value">{{.Summary.Healthy}}</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Rolled Back</div>
+        <div class="stat-value">{{.Summary.RolledBack}}</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Pending Bundles</div>
+        <div class="stat-value">{{.Summary.PendingBundles}}</div>
+      </div>
+    </section>
+
+    {{if not .Sites}}
+    <div class="empty">No sites tracked yet. Export a bundle with <code>miro export</code> or import a site report with <code>miro import-status</code>.</div>
+    {{else}}
+    <main class="sites">
+      {{range .Sites}}
+      <article class="site-card" data-site="{{.SiteID}}">
+        <div class="site-header">
+          <div class="site-title">
+            <h2>{{.SiteID}}</h2>
+            <span class="badge badge-{{.SyncTone}}">{{.SyncLabel}}</span>
+            <span class="badge badge-{{.HealthTone}}">{{.HealthLabel}}{{if .HealthMessage}} ({{.HealthMessage}}){{end}}</span>
+          </div>
+          <div class="meta">last contact: {{.LastContactSeq}} &middot; imported: {{.LastContactAt}}</div>
+        </div>
+
+        <div class="grid-two">
+          <div class="panel">
+            <h3>Desired</h3>
+            {{if .Desired}}
+            <dl>
+              <dt>Sequence</dt><dd><code>{{.Desired.Sequence}}</code> ({{.Desired.BundleID}})</dd>
+              <dt>System</dt><dd><code>{{.Desired.SystemPath}}</code></dd>
+              <dt>Model</dt>
+              <dd>
+                {{if .Desired.ModelName}}{{.Desired.ModelName}}<br>{{end}}
+                {{if .Desired.ModelSHA256}}<code>{{.Desired.ModelSHA256}}</code>{{else}}—{{end}}
+              </dd>
+              {{if .Desired.EvalSuite}}<dt>Eval Suite</dt><dd><code>{{.Desired.EvalSuite}}</code></dd>{{end}}
+              {{if .Desired.ExportedAt}}<dt>Exported</dt><dd><code>{{.Desired.ExportedAt}}</code></dd>{{end}}
+            </dl>
+            {{else}}
+            <div class="meta">No desired bundle exported.</div>
+            {{end}}
+          </div>
+
+          <div class="panel">
+            <h3>Actual</h3>
+            {{if .Actual}}
+            <dl>
+              <dt>Sequence</dt><dd><code>{{.Actual.LastAppliedSequence}}</code> (gen {{.Actual.CurrentGeneration}})</dd>
+              <dt>System</dt><dd>{{if .Actual.CurrentSystem}}<code>{{.Actual.CurrentSystem}}</code>{{else}}—{{end}}</dd>
+              <dt>Model</dt><dd>{{if .Actual.CurrentModelSHA256}}<code>{{.Actual.CurrentModelSHA256}}</code>{{else}}—{{end}}</dd>
+              <dt>Health</dt><dd>{{.HealthLabel}}{{if .HealthMessage}} — {{.HealthMessage}}{{end}}</dd>
+              {{if .EvalResult}}
+              <dt>Eval Gate</dt>
+              <dd>
+                <span class="badge badge-{{if .EvalResult.Passed}}ok{{else}}bad{{end}}">{{if .EvalResult.Passed}}passed{{else}}failed{{end}}</span>
+                <code>{{.EvalResult.Suite}}</code> ({{.EvalResult.PassedCases}}/{{.EvalResult.TotalCases}}, threshold {{.EvalThresholdPercent}}%)
+              </dd>
+              {{end}}
+            </dl>
+            {{else}}
+            <div class="meta">No status report imported yet.</div>
+            {{end}}
+          </div>
+        </div>
+
+        {{if .PendingBundles}}
+        <div class="panel section">
+          <h3>Pending Bundles (Awaiting Status)</h3>
+          <table>
+            <thead>
+              <tr>
+                <th>Seq</th>
+                <th>Bundle</th>
+                <th>System</th>
+                <th>Model</th>
+                <th>Exported</th>
+              </tr>
+            </thead>
+            <tbody>
+              {{range .PendingBundles}}
+              <tr>
+                <td><code>{{.Sequence}}</code></td>
+                <td><code>{{.BundleID}}</code></td>
+                <td><code>{{.SystemPath}}</code></td>
+                <td>{{if .ModelName}}{{.ModelName}}{{else if .ModelSHA256}}<code>{{.ModelSHA256}}</code>{{else}}—{{end}}</td>
+                <td>{{if .ExportedAt}}<code>{{.ExportedAt}}</code>{{else}}—{{end}}</td>
+              </tr>
+              {{end}}
+            </tbody>
+          </table>
+        </div>
+        {{end}}
+
+        {{if .RolloutEvents}}
+        <div class="panel section">
+          <h3>Rollout History</h3>
+          <table>
+            <thead>
+              <tr>
+                <th>Seq</th>
+                <th>Outcome</th>
+                <th>Bundle</th>
+                <th>Reason</th>
+                <th>Target System</th>
+              </tr>
+            </thead>
+            <tbody>
+              {{range .RolloutEvents}}
+              <tr>
+                <td><code>{{.Sequence}}</code></td>
+                <td><span class="badge badge-{{.Tone}}">{{.Outcome}}</span></td>
+                <td>{{if .BundleID}}<code>{{.BundleID}}</code>{{else}}—{{end}}</td>
+                <td>{{if .Reason}}{{.Reason}}{{else}}—{{end}}</td>
+                <td>{{if .TargetSystem}}<code>{{.TargetSystem}}</code>{{else}}—{{end}}</td>
+              </tr>
+              {{end}}
+            </tbody>
+          </table>
+        </div>
+        {{end}}
+
+        {{if and .EvalResult .EvalResult.Cases}}
+        <details>
+          <summary>Eval Case Details ({{.EvalResult.Suite}}: {{.EvalResult.PassedCases}}/{{.EvalResult.TotalCases}})</summary>
+          <table>
+            <thead>
+              <tr>
+                <th>Case</th>
+                <th>Result</th>
+                <th>Output</th>
+                <th>Reason</th>
+              </tr>
+            </thead>
+            <tbody>
+              {{range .EvalResult.Cases}}
+              <tr>
+                <td><code>{{.Name}}</code></td>
+                <td><span class="badge badge-{{if .Passed}}ok{{else}}bad{{end}}">{{if .Passed}}pass{{else}}fail{{end}}</span></td>
+                <td>{{if .Output}}<code>{{.Output}}</code>{{else}}—{{end}}</td>
+                <td>{{if .Reason}}{{.Reason}}{{else}}—{{end}}</td>
+              </tr>
+              {{end}}
+            </tbody>
+          </table>
+        </details>
+        {{end}}
+
+        {{if .AgentLogTail}}
+        <details>
+          <summary>Agent Log Tail ({{len .AgentLogTail}} lines)</summary>
+          <pre class="log-tail">{{range .AgentLogTail}}{{.}}
+{{end}}</pre>
+        </details>
+        {{end}}
+      </article>
+      {{end}}
+    </main>
+    {{end}}
+
+    <footer>
+      <span>Miro &mdash; air-gapped NixOS LLM inference delivery</span>
+      <span>Reload page to refresh from hub state</span>
+    </footer>
+  </div>
+</body>
+</html>

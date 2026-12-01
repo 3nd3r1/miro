@@ -33,6 +33,8 @@ func runWithRunner(ctx context.Context, args []string, runner Runner, stdout, st
 		return runImportStatus(args[1:], runner, stdout, stderr)
 	case "status":
 		return runStatus(args[1:], runner, stdout, stderr)
+	case "serve":
+		return runServe(ctx, args[1:], stdout, stderr)
 	case "version", "-v", "--version":
 		fmt.Fprintf(stdout, "miro %s\n", version)
 		return 0
@@ -182,7 +184,31 @@ func runStatus(args []string, runner Runner, stdout, stderr io.Writer) int {
 	return 0
 }
 
+func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	statePath := fs.String("state", "", "path to hub state file")
+	listenAddr := fs.String("listen", defaultListenAddr, "address to bind HTTP server (host:port)")
+	if err := fs.Parse(args); err != nil {
+		return 1
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintln(stderr, "usage: miro serve [--state <path>] [--listen <addr>]")
+		return 1
+	}
+
+	if err := Serve(ctx, ServeOptions{
+		StatePath:  resolveStatePath(*statePath),
+		ListenAddr: *listenAddr,
+		Stdout:     stdout,
+	}); err != nil {
+		fmt.Fprintf(stderr, "miro serve: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
 func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "usage: miro <command> [flags] [args]")
-	fmt.Fprintln(w, "commands: build, export, import-status, status, version, help")
+	fmt.Fprintln(w, "commands: build, export, import-status, status, serve, version, help")
 }
