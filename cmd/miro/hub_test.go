@@ -800,3 +800,337 @@ func TestHubExportWithEvalAndStatusDisplay(t *testing.T) {
 		t.Fatalf("missing eval_result in json status: %+v", decoded.Sites["site-a"].Actual)
 	}
 }
+
+func TestMultiSiteFleetExportImportAndStatus(t *testing.T) {
+	tmp := t.TempDir()
+	keys := generateTestKeys(t, tmp)
+
+	// Add distinct ed25519 keys for site-b and site-c in the same siteKeysDir.
+	siteBPub, siteBPriv, err := bundle.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	siteCPub, _, err := bundle.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bundle.WritePublicKey(filepath.Join(keys.siteKeysDir, "site-b.pub"), siteBPub); err != nil {
+		t.Fatal(err)
+	}
+	if err := bundle.WritePublicKey(filepath.Join(keys.siteKeysDir, "site-c.pub"), siteCPub); err != nil {
+		t.Fatal(err)
+	}
+
+	modelA := filepath.Join(tmp, "qwen.gguf")
+	modelB := filepath.Join(tmp, "smollm2.gguf")
+	if err := os.WriteFile(modelA, []byte("qwen-weights"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(modelB, []byte("smollm2-weights"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sumA, _, err := bundle.HashFile(modelA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sumB, _, err := bundle.HashFile(modelB)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	basicEval := filepath.Join(tmp, "basic.json")
+	if err := os.WriteFile(basicEval, []byte(`{"name":"basic-smoke","pass_threshold":1,"cases":[{"name":"c1","prompt":"hi","contains":"hi"}]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	failEval := filepath.Join(tmp, "failing.json")
+	if err := os.WriteFile(failEval, []byte(`{"name":"failing-gate","pass_threshold":1,"cases":[{"name":"c1","prompt":"hi","contains":"impossible"}]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	runner := &fakeRunner{
+		fn: func(_ string, args []string) (string, error) {
+			for i, a := range args {
+				if a == "--to" && i+1 < len(args) {
+					populateFakeCache(t, args[i+1])
+				}
+			}
+			return "", nil
+		},
+	}
+
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	statePath := filepath.Join(tmp, "fleet-state.json")
+	hub := &Hub{
+		StatePath: statePath,
+		Runner:    runner,
+		Now:       func() time.Time { return now },
+	}
+
+	const (
+		sysA  = "/nix/store/aaaa-nixos-system-site-a"
+		sysB1 = "/nix/store/bbbb1-nixos-system-site-b"
+		sysB2 = "/nix/store/bbbb2-nixos-system-site-b"
+		sysC  = "/nix/store/cccc-nixos-system-site-c"
+	)
+
+	// Export site-a (seq 1), site-b (seq 1, seq 2), site-c (seq 1).
+	if _, err := hub.Export(context.Background(), ExportOptions{
+		Site: "site-a", OutDir: filepath.Join(tmp, "out-a1"), SystemPath: sysA,
+		ModelPath: modelA, ModelName: "qwen2.5-0.5b-instruct-q4_k_m.gguf", EvalPath: basicEval,
+		Compression: "none", HubKeyPath: keys.hubKeyPath, NixKeyPath: keys.nixKeyPath,
+	}); err != nil {
+		t.Fatalf("export site-a: %v", err)
+	}
+	if _, err := hub.Export(context.Background(), ExportOptions{
+		Site: "site-b", OutDir: filepath.Join(tmp, "out-b1"), SystemPath: sysB1,
+		ModelPath: modelB, ModelName: "smollm2-360m-instruct-q8_0.gguf", EvalPath: basicEval,
+		Compression: "none", HubKeyPath: keys.hubKeyPath, NixKeyPath: keys.nixKeyPath,
+	}); err != nil {
+		t.Fatalf("export site-b seq 1: %v", err)
+	}
+	if _, err := hub.Export(context.Background(), ExportOptions{
+		Site: "site-b", OutDir: filepath.Join(tmp, "out-b2"), SystemPath: sysB2,
+		ModelPath: modelA, ModelName: "qwen2.5-0.5b-instruct-q4_k_m.gguf", EvalPath: failEval,
+		Compression: "none", HubKeyPath: keys.hubKeyPath, NixKeyPath: keys.nixKeyPath,
+	}); err != nil {
+		t.Fatalf("export site-b seq 2: %v", err)
+	}
+	if _, err := hub.Export(context.Background(), ExportOptions{
+		Site: "site-c", OutDir: filepath.Join(tmp, "out-c1"), SystemPath: sysC,
+		ModelPath: modelA, ModelName: "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+		Compression: "none", HubKeyPath: keys.hubKeyPath, NixKeyPath: keys.nixKeyPath,
+	}); err != nil {
+		t.Fatalf("export site-c: %v", err)
+	}
+
+	// Cross-site signature check: site-b status signed by site-a key must be rejected.
+	forgedBDir := filepath.Join(tmp, "status-b-wrong-key")
+	if err := status.WriteSignedDir(forgedBDir, &status.Bundle{
+		SiteID: "site-b", LastAppliedSequence: 1, CurrentSystem: sysB1, CurrentGeneration: 1,
+		Health: status.Health{Healthy: true, Message: "ok"},
+	}, keys.sitePriv); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hub.ImportStatus(ImportStatusOptions{Path: forgedBDir, SiteKeysDir: keys.siteKeysDir}); !errors.Is(err, status.ErrUnknownKey) {
+		t.Fatalf("expected ErrUnknownKey for cross-site signature, got %v", err)
+	}
+
+	// Import valid status for site-a (healthy, eval passed) and site-b (rolled back from seq 2 to seq 1).
+	now = now.Add(5 * time.Minute)
+	statusADir := filepath.Join(tmp, "status-a")
+	if err := status.WriteSignedDir(statusADir, &status.Bundle{
+		SiteID: "site-a", LastAppliedSequence: 1, CurrentSystem: sysA, CurrentGeneration: 2,
+		CurrentModelSHA256: sumA, Health: status.Health{Healthy: true, Message: "ok"},
+		EvalResult: &eval.Result{Suite: "basic-smoke", Passed: true, PassedCases: 2, TotalCases: 2, PassRate: 1, PassThreshold: 1},
+		RolloutEvents: []status.RolloutEvent{
+			{Sequence: 1, BundleID: "site-a-seq-0001", TargetSystem: sysA, ModelSHA256: sumA, Outcome: "applied"},
+		},
+	}, keys.sitePriv); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hub.ImportStatus(ImportStatusOptions{Path: statusADir, SiteKeysDir: keys.siteKeysDir}); err != nil {
+		t.Fatalf("import status site-a: %v", err)
+	}
+
+	now = now.Add(2 * time.Minute)
+	statusBDir := filepath.Join(tmp, "status-b")
+	if err := status.WriteSignedDir(statusBDir, &status.Bundle{
+		SiteID: "site-b", LastAppliedSequence: 1, CurrentSystem: sysB1, CurrentGeneration: 2,
+		CurrentModelSHA256: sumB, Health: status.Health{Healthy: true, Message: "ok"},
+		EvalResult: &eval.Result{Suite: "failing-gate", Passed: false, PassedCases: 0, TotalCases: 1, PassRate: 0, PassThreshold: 1},
+		RolloutEvents: []status.RolloutEvent{
+			{Sequence: 1, BundleID: "site-b-seq-0001", TargetSystem: sysB1, ModelSHA256: sumB, Outcome: "applied"},
+			{Sequence: 2, BundleID: "site-b-seq-0002", TargetSystem: sysB2, ModelSHA256: sumA, Outcome: "rolled_back", Reason: "eval gate failed: 0/1 passed"},
+		},
+	}, siteBPriv); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hub.ImportStatus(ImportStatusOptions{Path: statusBDir, SiteKeysDir: keys.siteKeysDir}); err != nil {
+		t.Fatalf("import status site-b: %v", err)
+	}
+
+	// Verify persisted metadata and sync statuses.
+	st, err := LoadState(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := SiteSyncStatus(st.Sites["site-a"]); got != "in_sync" {
+		t.Fatalf("site-a sync status = %q, want in_sync", got)
+	}
+	if got := SiteSyncStatus(st.Sites["site-b"]); got != "rolled_back" {
+		t.Fatalf("site-b sync status = %q, want rolled_back", got)
+	}
+	if got := SiteSyncStatus(st.Sites["site-c"]); got != "pending" {
+		t.Fatalf("site-c sync status = %q, want pending", got)
+	}
+	if st.Sites["site-a"].Desired.ModelName != "qwen2.5-0.5b-instruct-q4_k_m.gguf" || st.Sites["site-a"].Desired.EvalSuite != "basic-smoke" {
+		t.Fatalf("unexpected site-a desired metadata: %+v", st.Sites["site-a"].Desired)
+	}
+	if len(st.Sites["site-c"].PendingBundles) != 1 || st.Sites["site-c"].PendingBundles[0].ModelName != "qwen2.5-0.5b-instruct-q4_k_m.gguf" {
+		t.Fatalf("unexpected site-c pending metadata: %+v", st.Sites["site-c"].PendingBundles)
+	}
+
+	var out bytes.Buffer
+	if err := hub.WriteStatus(&out, false); err != nil {
+		t.Fatal(err)
+	}
+	text := out.String()
+	for _, want := range []string{
+		"site: site-a",
+		"desired: seq=1 system=" + sysA + " model=" + sumA + " (qwen2.5-0.5b-instruct-q4_k_m.gguf) eval=basic-smoke",
+		"contact: 2026-12-01T10:05:00Z",
+		"site: site-b",
+		"desired: seq=2 system=" + sysB2 + " model=" + sumA + " (qwen2.5-0.5b-instruct-q4_k_m.gguf) eval=failing-gate",
+		"contact: 2026-12-01T10:07:00Z",
+		"eval:    failing-gate failed (0/1, threshold=100%)",
+		"rollout: seq=2 rolled_back (eval gate failed: 0/1 passed)",
+		"site: site-c",
+		"actual:  none",
+		"pending: site-c-seq-0001(seq=1)",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("multi-site status missing %q:\n%s", want, text)
+		}
+	}
+	// Verify deterministic site ordering.
+	idxA := strings.Index(text, "site: site-a")
+	idxB := strings.Index(text, "site: site-b")
+	idxC := strings.Index(text, "site: site-c")
+	if idxA < 0 || idxA >= idxB || idxB >= idxC {
+		t.Fatalf("sites not sorted alphabetically: %d, %d, %d", idxA, idxB, idxC)
+	}
+}
+
+func TestLoadLegacyStateWithoutModelNameOrEvalSuite(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "legacy-state.json")
+	legacy := `{
+  "sites": {
+    "site-a": {
+      "site_id": "site-a",
+      "last_exported_sequence": 1,
+      "desired": {
+        "sequence": 1,
+        "bundle_id": "site-a-seq-0001",
+        "system_path": "/nix/store/1111-v1",
+        "model_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "pending_bundles": [
+        {
+          "bundle_id": "site-a-seq-0001",
+          "sequence": 1,
+          "system_path": "/nix/store/1111-v1"
+        }
+      ]
+    }
+  }
+}`
+	if err := os.WriteFile(statePath, []byte(legacy), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st, err := LoadState(statePath)
+	if err != nil {
+		t.Fatalf("LoadState legacy: %v", err)
+	}
+	site := st.Sites["site-a"]
+	if site == nil || site.Desired == nil || site.Desired.ModelName != "" || site.Desired.EvalSuite != "" {
+		t.Fatalf("unexpected legacy desired state: %+v", site)
+	}
+	if len(site.PendingBundles) != 1 || site.PendingBundles[0].ModelName != "" {
+		t.Fatalf("unexpected legacy pending bundles: %+v", site.PendingBundles)
+	}
+}
+
+func TestSiteSyncStatus(t *testing.T) {
+	tests := []struct {
+		name string
+		site *SiteState
+		want string
+	}{
+		{name: "nil", site: nil, want: "unknown"},
+		{name: "empty", site: &SiteState{SiteID: "s"}, want: "unknown"},
+		{name: "desired only", site: &SiteState{SiteID: "s", Desired: &DesiredState{Sequence: 1}}, want: "pending"},
+		{
+			name: "reported healthy without desired",
+			site: &SiteState{SiteID: "s", Actual: &ActualState{Health: status.Health{Healthy: true}}},
+			want: "reported",
+		},
+		{
+			name: "reported unhealthy without desired",
+			site: &SiteState{SiteID: "s", Actual: &ActualState{Health: status.Health{Healthy: false}}},
+			want: "unhealthy",
+		},
+		{
+			name: "in sync healthy",
+			site: &SiteState{
+				SiteID:  "s",
+				Desired: &DesiredState{Sequence: 2, SystemPath: "/nix/store/v2"},
+				Actual:  &ActualState{LastAppliedSequence: 2, CurrentSystem: "/nix/store/v2", Health: status.Health{Healthy: true}},
+			},
+			want: "in_sync",
+		},
+		{
+			name: "in sync unhealthy",
+			site: &SiteState{
+				SiteID:  "s",
+				Desired: &DesiredState{Sequence: 2, SystemPath: "/nix/store/v2"},
+				Actual:  &ActualState{LastAppliedSequence: 2, CurrentSystem: "/nix/store/v2", Health: status.Health{Healthy: false}},
+			},
+			want: "unhealthy",
+		},
+		{
+			name: "rolled back desired sequence",
+			site: &SiteState{
+				SiteID:  "s",
+				Desired: &DesiredState{Sequence: 2, SystemPath: "/nix/store/v2"},
+				Actual: &ActualState{
+					LastAppliedSequence: 1,
+					CurrentSystem:       "/nix/store/v1",
+					Health:              status.Health{Healthy: true},
+					RolloutEvents:       []status.RolloutEvent{{Sequence: 2, Outcome: "rolled_back"}},
+				},
+			},
+			want: "rolled_back",
+		},
+		{
+			name: "failed desired sequence",
+			site: &SiteState{
+				SiteID:  "s",
+				Desired: &DesiredState{Sequence: 2, SystemPath: "/nix/store/v2"},
+				Actual: &ActualState{
+					LastAppliedSequence: 1,
+					CurrentSystem:       "/nix/store/v1",
+					Health:              status.Health{Healthy: true},
+					RolloutEvents:       []status.RolloutEvent{{Sequence: 2, Outcome: "rejected"}},
+				},
+			},
+			want: "failed",
+		},
+		{
+			name: "pending in-flight bundle",
+			site: &SiteState{
+				SiteID:         "s",
+				Desired:        &DesiredState{Sequence: 2, SystemPath: "/nix/store/v2"},
+				Actual:         &ActualState{LastAppliedSequence: 1, CurrentSystem: "/nix/store/v1", Health: status.Health{Healthy: true}},
+				PendingBundles: []ExportedBundle{{Sequence: 2, BundleID: "s-seq-0002"}},
+			},
+			want: "pending",
+		},
+		{
+			name: "drifted without pending or terminal event",
+			site: &SiteState{
+				SiteID:  "s",
+				Desired: &DesiredState{Sequence: 2, SystemPath: "/nix/store/v2"},
+				Actual:  &ActualState{LastAppliedSequence: 1, CurrentSystem: "/nix/store/v1", Health: status.Health{Healthy: true}},
+			},
+			want: "drifted",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := SiteSyncStatus(tc.site); got != tc.want {
+				t.Fatalf("SiteSyncStatus() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

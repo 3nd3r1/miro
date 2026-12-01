@@ -32,7 +32,9 @@ type DesiredState struct {
 	Sequence    uint64 `json:"sequence"`
 	BundleID    string `json:"bundle_id"`
 	SystemPath  string `json:"system_path"`
+	ModelName   string `json:"model_name,omitempty"`
 	ModelSHA256 string `json:"model_sha256,omitempty"`
+	EvalSuite   string `json:"eval_suite,omitempty"`
 	ExportedAt  string `json:"exported_at,omitempty"`
 }
 
@@ -41,7 +43,9 @@ type ExportedBundle struct {
 	BundleID    string `json:"bundle_id"`
 	Sequence    uint64 `json:"sequence"`
 	SystemPath  string `json:"system_path"`
+	ModelName   string `json:"model_name,omitempty"`
 	ModelSHA256 string `json:"model_sha256,omitempty"`
+	EvalSuite   string `json:"eval_suite,omitempty"`
 	OutputDir   string `json:"output_dir,omitempty"`
 	ExportedAt  string `json:"exported_at,omitempty"`
 }
@@ -98,6 +102,54 @@ func (s *HubState) getOrCreateSite(siteID string) *SiteState {
 		s.Sites[siteID] = site
 	}
 	return site
+}
+
+// SiteSyncStatus classifies a site's convergence between desired and actual state.
+func SiteSyncStatus(site *SiteState) string {
+	if site == nil {
+		return "unknown"
+	}
+	if site.Actual == nil {
+		if site.Desired != nil {
+			return "pending"
+		}
+		return "unknown"
+	}
+	if site.Desired == nil {
+		if !site.Actual.Health.Healthy {
+			return "unhealthy"
+		}
+		return "reported"
+	}
+	if site.Actual.CurrentSystem == site.Desired.SystemPath &&
+		site.Actual.LastAppliedSequence >= site.Desired.Sequence {
+		if !site.Actual.Health.Healthy {
+			return "unhealthy"
+		}
+		return "in_sync"
+	}
+	if outcome := outcomeForSequence(site.Actual.RolloutEvents, site.Desired.Sequence); outcome != "" {
+		return outcome
+	}
+	if len(site.PendingBundles) > 0 {
+		return "pending"
+	}
+	return "drifted"
+}
+
+func outcomeForSequence(events []status.RolloutEvent, seq uint64) string {
+	for i := len(events) - 1; i >= 0; i-- {
+		if events[i].Sequence != seq {
+			continue
+		}
+		switch events[i].Outcome {
+		case "rolled_back":
+			return "rolled_back"
+		case "rollback_failed", "failed", "rejected":
+			return "failed"
+		}
+	}
+	return ""
 }
 
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {

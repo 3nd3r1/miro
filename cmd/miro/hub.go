@@ -315,19 +315,27 @@ func (h *Hub) buildManifest(
 }
 
 func recordExport(site *SiteState, m *bundle.Manifest, modelSHA, absOutDir string) {
+	var modelName string
+	if len(m.Models) > 0 {
+		modelName = m.Models[0].Name
+	}
 	site.LastExportedSequence = m.Sequence
 	site.Desired = &DesiredState{
 		Sequence:    m.Sequence,
 		BundleID:    m.BundleID,
 		SystemPath:  m.TargetSystem,
+		ModelName:   modelName,
 		ModelSHA256: modelSHA,
+		EvalSuite:   m.EvalSuite,
 		ExportedAt:  m.CreatedAt,
 	}
 	site.PendingBundles = append(site.PendingBundles, ExportedBundle{
 		BundleID:    m.BundleID,
 		Sequence:    m.Sequence,
 		SystemPath:  m.TargetSystem,
+		ModelName:   modelName,
 		ModelSHA256: modelSHA,
+		EvalSuite:   m.EvalSuite,
 		OutputDir:   absOutDir,
 		ExportedAt:  m.CreatedAt,
 	})
@@ -500,43 +508,63 @@ func (h *Hub) WriteStatus(w io.Writer, asJSON bool) error {
 
 func writeSiteStatus(w io.Writer, site *SiteState) {
 	fmt.Fprintf(w, "site: %s\n", site.SiteID)
-	if site.Desired != nil {
-		fmt.Fprintf(w, "  desired: seq=%d system=%s model=%s\n",
-			site.Desired.Sequence,
-			site.Desired.SystemPath,
-			emptyDash(site.Desired.ModelSHA256),
-		)
-	} else {
+	writeDesiredLine(w, site.Desired)
+	writeActualSection(w, site.Actual)
+	writePendingLine(w, site.PendingBundles)
+}
+
+func writeDesiredLine(w io.Writer, d *DesiredState) {
+	if d == nil {
 		fmt.Fprintln(w, "  desired: none")
+		return
 	}
+	line := fmt.Sprintf("  desired: seq=%d system=%s model=%s",
+		d.Sequence,
+		d.SystemPath,
+		emptyDash(d.ModelSHA256),
+	)
+	if d.ModelName != "" {
+		line += " (" + d.ModelName + ")"
+	}
+	if d.EvalSuite != "" {
+		line += " eval=" + d.EvalSuite
+	}
+	fmt.Fprintln(w, line)
+}
 
-	if site.Actual != nil {
-		healthStr := "unhealthy"
-		if site.Actual.Health.Healthy {
-			healthStr = "healthy"
-		}
-		if site.Actual.Health.Message != "" {
-			healthStr += " (" + site.Actual.Health.Message + ")"
-		}
-		fmt.Fprintf(w, "  actual:  seq=%d gen=%d system=%s model=%s health=%s\n",
-			site.Actual.LastAppliedSequence,
-			site.Actual.CurrentGeneration,
-			emptyDash(site.Actual.CurrentSystem),
-			emptyDash(site.Actual.CurrentModelSHA256),
-			healthStr,
-		)
-		writeEvalSummary(w, site.Actual.EvalResult)
-		writeLatestRolloutFailure(w, site.Actual.RolloutEvents)
-	} else {
+func writeActualSection(w io.Writer, a *ActualState) {
+	if a == nil {
 		fmt.Fprintln(w, "  actual:  none")
+		return
 	}
+	healthStr := "unhealthy"
+	if a.Health.Healthy {
+		healthStr = "healthy"
+	}
+	if a.Health.Message != "" {
+		healthStr += " (" + a.Health.Message + ")"
+	}
+	fmt.Fprintf(w, "  actual:  seq=%d gen=%d system=%s model=%s health=%s\n",
+		a.LastAppliedSequence,
+		a.CurrentGeneration,
+		emptyDash(a.CurrentSystem),
+		emptyDash(a.CurrentModelSHA256),
+		healthStr,
+	)
+	if a.ImportedAt != "" {
+		fmt.Fprintf(w, "  contact: %s\n", a.ImportedAt)
+	}
+	writeEvalSummary(w, a.EvalResult)
+	writeLatestRolloutFailure(w, a.RolloutEvents)
+}
 
-	if len(site.PendingBundles) == 0 {
+func writePendingLine(w io.Writer, pending []ExportedBundle) {
+	if len(pending) == 0 {
 		fmt.Fprintln(w, "  pending: none")
 		return
 	}
-	pendingParts := make([]string, 0, len(site.PendingBundles))
-	for _, b := range site.PendingBundles {
+	pendingParts := make([]string, 0, len(pending))
+	for _, b := range pending {
 		pendingParts = append(pendingParts, fmt.Sprintf("%s(seq=%d)", b.BundleID, b.Sequence))
 	}
 	fmt.Fprintf(w, "  pending: %s\n", strings.Join(pendingParts, ", "))
