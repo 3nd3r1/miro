@@ -7,29 +7,11 @@ let
   model = models.qwen25-05b;
   devKeys = ../../keys/dev;
   evalsDir = ../../evals;
+  testCommon = import ./common.nix { inherit pkgs; };
 
-  siteABase = {
-    imports = [ ../sites/site-a.nix ];
-
-    # QEMU VM tests boot via direct kernel/initrd without a GRUB boot disk.
-    boot.loader.grub.enable = pkgs.lib.mkForce false;
-
-    virtualisation = {
-      vlans = [ ];
-      qemu.networkingOptions = pkgs.lib.mkForce [ "-nic none" ];
-      memorySize = 2048;
-      cores = 2;
-      diskSize = 6144;
-      writableStore = true;
-      writableStoreUseTmpfs = false;
-    };
-
-    environment.systemPackages = with pkgs; [
-      curl
-      jq
-    ];
-
-    miro.agent.healthTimeout = pkgs.lib.mkForce "25s";
+  siteABase = testCommon.mkOfflineSite {
+    siteModule = ../sites/site-a.nix;
+    healthTimeout = "25s";
   };
 in
 pkgs.testers.runNixOSTest {
@@ -67,34 +49,15 @@ pkgs.testers.runNixOSTest {
 
     hub =
       { nodes, ... }:
-      {
-        virtualisation = {
-          memorySize = 1024;
-          cores = 2;
-          diskSize = 6144;
-          writableStore = true;
-          writableStoreUseTmpfs = false;
-          additionalPaths = [
-            nodes.site_a_v2.system.build.toplevel
-            nodes.site_a_v3_broken.system.build.toplevel
-            nodes.site_a_v4_bad_eval.system.build.toplevel
-            model.file
-            devKeys
-            evalsDir
-          ];
-        };
-
-        nix.settings = {
-          experimental-features = [
-            "nix-command"
-            "flakes"
-          ];
-        };
-
-        environment.systemPackages = [
-          miroPackages.miro
-          pkgs.curl
-          pkgs.jq
+      testCommon.mkHub {
+        inherit miroPackages;
+        additionalPaths = [
+          nodes.site_a_v2.system.build.toplevel
+          nodes.site_a_v3_broken.system.build.toplevel
+          nodes.site_a_v4_bad_eval.system.build.toplevel
+          model.file
+          devKeys
+          evalsDir
         ];
       };
   };

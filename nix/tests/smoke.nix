@@ -1,25 +1,15 @@
 { pkgs, models }:
 let
   model = models.qwen25-05b;
+  testCommon = import ./common.nix { inherit pkgs; };
 in
 pkgs.testers.runNixOSTest {
   name = "site-a-smoke";
 
-  nodes.site_a = {
-    imports = [ ../sites/site-a.nix ];
-
-    virtualisation = {
-      vlans = [ ];
-      qemu.networkingOptions = pkgs.lib.mkForce [ "-nic none" ];
-      memorySize = 2048;
-      cores = 2;
-      diskSize = 2048;
-    };
-
-    environment.systemPackages = with pkgs; [
-      curl
-      jq
-    ];
+  nodes.site_a = testCommon.mkOfflineSite {
+    siteModule = ../sites/site-a.nix;
+    diskSize = 2048;
+    writableStore = false;
   };
 
   testScript = ''
