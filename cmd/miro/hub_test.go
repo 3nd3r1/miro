@@ -516,7 +516,7 @@ func TestDevKeysLoadCleanly(t *testing.T) {
 	if _, err := os.Stat(devDir); errors.Is(err, os.ErrNotExist) {
 		t.Skip("keys/dev not present in isolated build sandbox")
 	}
-	for _, name := range []string{"hub", "site-a"} {
+	for _, name := range []string{"hub", "site-a", "site-b", "site-c"} {
 		priv, err := bundle.ReadPrivateKey(filepath.Join(devDir, name+".key"))
 		if err != nil {
 			t.Fatalf("ReadPrivateKey %s: %v", name, err)

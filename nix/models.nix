@@ -11,4 +11,16 @@
       inherit sha256;
     };
   };
+
+  smollm2-360m = rec {
+    name = "smollm2-360m-instruct-q8_0.gguf";
+    sha256 = "48ab3034d0dd401fbc721eb1df3217902fee7dab9078992d66431f09b7750201";
+    size = 386404992;
+
+    # Hub/test-driver side only: never reference `file` inside a site NixOS closure.
+    file = pkgs.fetchurl {
+      url = "https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct-GGUF/resolve/593b5a2e04c8f3e4ee880263f93e0bd2901ad47f/${name}";
+      inherit sha256;
+    };
+  };
 }

@@ -1,34 +1,19 @@
 { lib, ... }:
 {
-  imports = [
-    ../modules/agent.nix
-    ../modules/inference.nix
-  ];
+  imports = [ ./common.nix ];
 
-  networking = {
-    hostName = "site-a";
-    useDHCP = false;
-    interfaces = { };
-    nameservers = [ ];
-  };
+  networking.hostName = "site-a";
 
-  services.timesyncd.enable = false;
+  environment.etc."miro-release".text = lib.mkDefault "qwen25-05b-v1\n";
 
   miro.agent = {
-    enable = true;
     siteId = "site-a";
-    # Dev-only keys (insecure; see keys/dev/README.md).
-    trustedNixPublicKeys = [
-      (lib.strings.trim (builtins.readFile ../../keys/dev/nix-cache.pub))
-    ];
-    hubPublicKeyFile = ../../keys/dev/hub.pub;
+    # Dev-only key (insecure; see keys/dev/README.md).
     sitePrivateKeyFile = ../../keys/dev/site-a.key;
   };
 
   miro.inference = {
-    enable = true;
+    # qwen2.5-0.5b-instruct-q4_k_m.gguf
     modelSha256 = "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db";
   };
-
-  system.stateVersion = "25.05";
 }
