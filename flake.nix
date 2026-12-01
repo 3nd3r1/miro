@@ -50,6 +50,9 @@
         e2e-loop = import ./nix/tests/e2e.nix {
           inherit pkgs models miroPackages;
         };
+        e2e-demo = import ./nix/tests/demo.nix {
+          inherit pkgs models miroPackages;
+        };
       };
 
       devShells.${system}.default = import ./shell.nix { inherit pkgs; };
