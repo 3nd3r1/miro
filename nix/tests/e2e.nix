@@ -93,6 +93,7 @@ pkgs.testers.runNixOSTest {
 
         environment.systemPackages = [
           miroPackages.miro
+          pkgs.curl
           pkgs.jq
         ];
       };
@@ -246,6 +247,20 @@ pkgs.testers.runNixOSTest {
       assert f"system={site_a_v2} model={model_sha256} health=healthy (ok)" in after_status, after_status
       assert "eval:    basic-smoke passed (2/2, threshold=100%)" in after_status, after_status
       assert "pending: none" in after_status, after_status
+
+      # Start miro serve on the hub VM and confirm the HTML dashboard reflects in-sync healthy state.
+      hub.succeed(
+        f"systemd-run --unit=miro-serve miro serve --state {hub_state} --listen 127.0.0.1:8090"
+      )
+      hub.wait_until_succeeds("curl -fsS http://127.0.0.1:8090/healthz | grep -qx ok")
+      dash_v2 = hub.succeed("curl -fsS http://127.0.0.1:8090/")
+      assert 'data-site="site-a"' in dash_v2, dash_v2
+      assert "In Sync" in dash_v2, dash_v2
+      assert "Healthy" in dash_v2, dash_v2
+      assert site_a_v2 in dash_v2, dash_v2
+      assert model_name in dash_v2, dash_v2
+      assert "basic-smoke" in dash_v2, dash_v2
+      assert "Pending Bundles (Awaiting Status)" not in dash_v2, dash_v2
 
       # 8. Deliver a tampered/bad-signature bundle to site-a and verify rejection without changing v2.
       site_a.succeed(
@@ -465,5 +480,22 @@ pkgs.testers.runNixOSTest {
       assert ev_actual["rollout_events"][4]["sequence"] == 3, ev_actual
       assert ev_actual["rollout_events"][4]["outcome"] == "rolled_back", ev_actual
       assert "eval gate failed" in ev_actual["rollout_events"][4]["reason"], ev_actual
+
+      # 20. Verify the live-reloading miro serve dashboard and /api/status reflect rollback history and cleared pending.
+      dash_final = hub.succeed("curl -fsS http://127.0.0.1:8090/")
+      assert 'data-site="site-a"' in dash_final, dash_final
+      assert "Rolled Back" in dash_final, dash_final
+      assert "Healthy" in dash_final, dash_final
+      assert site_a_v2 in dash_final, dash_final
+      assert site_a_v4_bad_eval in dash_final, dash_final
+      assert "failing-gate" in dash_final, dash_final
+      assert "eval gate failed:" in dash_final, dash_final
+      assert "health check failed" in dash_final, dash_final
+      assert "replayed or stale sequence" in dash_final, dash_final
+      assert "Pending Bundles (Awaiting Status)" not in dash_final, dash_final
+
+      api_json = json.loads(hub.succeed("curl -fsS http://127.0.0.1:8090/api/status"))
+      assert api_json == ev_status_json, f"mismatch between /api/status and miro status --json: {api_json}"
+      hub.succeed("systemctl stop miro-serve")
     '';
 }
