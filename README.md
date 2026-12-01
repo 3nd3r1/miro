@@ -2,7 +2,7 @@
 
 Apollo-style continuous delivery of LLM inference to air-gapped NixOS sites.
 
-Status: milestones `m-0` (skeleton), `m-1` (one full loop), `m-2` (signing and anti-replay), `m-3` (rollback), `m-4` (eval gate), and `m-5` (fleet and dashboard) are done. Signed hub exports, `require-sigs = true` offline activation, monotonic sequence anti-replay, local llama.cpp inference, health-check and deterministic eval gates with automatic rollback, multi-site fleet configs (`site-a`, `site-b`, `site-c` across two GGUF models), signed status import, and the `miro serve` HTML dashboard all pass in NixOS VM tests. Full multi-site demo E2E test (`m-6`) is next. See [PROJECT.md](PROJECT.md) and [backlog/docs/doc-1 - Direction.md](backlog/docs/doc-1%20-%20Direction.md) for the full plan.
+Status: milestones `m-0` (skeleton), `m-1` (one full loop), `m-2` (signing and anti-replay), `m-3` (rollback), `m-4` (eval gate), `m-5` (fleet and dashboard), and `m-6` (E2E test) are done. Signed hub exports, `require-sigs = true` offline activation, monotonic sequence anti-replay, local llama.cpp inference, health-check and deterministic eval gates with automatic rollback, multi-site fleet configs (`site-a`, `site-b`, `site-c` across two GGUF models), signed status import, the `miro serve` HTML dashboard, and the 3-VM multi-site demo scenario (`e2e-demo`) all pass under `nix flake check`. Docs (`m-7`) are next. See [PROJECT.md](PROJECT.md) and [backlog/docs/doc-1 - Direction.md](backlog/docs/doc-1%20-%20Direction.md) for the full plan.
 
 ## What works now
 
@@ -13,11 +13,11 @@ Status: milestones `m-0` (skeleton), `m-1` (one full loop), `m-2` (signing and a
 - Dev-only keypairs under `keys/dev/` (clearly marked insecure for local dev and VM tests).
 - Content-addressed GGUF weights under `/var/lib/miro/models/<sha256>` outside `/nix/store`, served by `llama-cpp` on `127.0.0.1:8080`.
 - Partial-copy detection by file size and SHA-256 checksum so incomplete transfers are deferred until complete.
-- Two NixOS VM checks in `flake.nix`: `site-a-smoke` (single offline inference VM) and `e2e-loop` (hub VM + air-gapped `site-a` VM verifying signed delivery, passing eval gate, live `miro serve` dashboard, tampered manifest and replay rejections, hub rejection of tampered status, health-check failure rollback, and eval-gate failure rollback).
+- Three NixOS VM checks in `flake.nix`: `site-a-smoke` (single offline inference VM), `e2e-loop` (hub VM + air-gapped `site-a` VM verifying signed delivery, passing eval gate, live `miro serve` dashboard, tampered manifest and replay rejections, hub rejection of tampered status, health-check failure rollback, and eval-gate failure rollback), and `e2e-demo` (3-VM multi-site demo with hub + air-gapped `site-a` and `site-b` establishing v1 `smollm2-360m`, upgrading to v2 `qwen25-05b` where `site-a` passes eval and `site-b` fails eval and rolls back to healthy v1, verifying the live `miro serve` dashboard, and rejecting a replayed `seq=1` bundle on `site-a`).
 
 ## Planned next
 
-Full multi-site demo E2E test (`m-6`) and docs (`m-7`).
+Docs: architecture diagram, quickstart, and air-gap gotchas (`m-7`).
 
 ## Development and testing
 
@@ -25,6 +25,7 @@ Full multi-site demo E2E test (`m-6`) and docs (`m-7`).
 nix-shell --run "make check"                   # golangci-lint + Go unit tests
 nix build .#checks.x86_64-linux.site-a-smoke -L # offline site inference VM test
 nix build .#checks.x86_64-linux.e2e-loop -L     # hub + air-gapped site courier loop test
+nix build .#checks.x86_64-linux.e2e-demo -L     # hub + 2 air-gapped sites demo scenario
 nix flake check                                 # run all flake checks
 ```
 
