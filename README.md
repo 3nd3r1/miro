@@ -2,7 +2,7 @@
 
 Apollo-style continuous delivery of LLM inference to air-gapped NixOS sites.
 
-Status: milestones `m-0` (skeleton), `m-1` (one full loop), `m-2` (signing and anti-replay), `m-3` (rollback), `m-4` (eval gate), `m-5` (fleet and dashboard), and `m-6` (E2E test) are done. Signed hub exports, `require-sigs = true` offline activation, monotonic sequence anti-replay, local llama.cpp inference, health-check and deterministic eval gates with automatic rollback, multi-site fleet configs (`site-a`, `site-b`, `site-c` across two GGUF models), signed status import, the `miro serve` HTML dashboard, and the 3-VM multi-site demo scenario (`e2e-demo`) all pass under `nix flake check`. Docs (`m-7`) are next. See [PROJECT.md](PROJECT.md) for the full plan.
+Status: milestones `m-0` (skeleton), `m-1` (one full loop), `m-2` (signing and anti-replay), `m-3` (rollback), `m-4` (eval gate), `m-5` (fleet and dashboard), and `m-6` (E2E test) are done. Signed hub exports, `require-sigs = true` offline activation, monotonic sequence anti-replay, local llama.cpp inference, health-check and deterministic eval gates with automatic rollback, multi-site fleet configs (`site-a`, `site-b`, `site-c` across two GGUF models), signed status import, the `miro serve` HTML dashboard, and the 3-VM multi-site demo scenario (`e2e-demo`) all pass under `nix flake check`. Docs (`m-7`) are next.
 
 ## What works now
 

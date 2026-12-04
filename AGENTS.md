@@ -1,6 +1,6 @@
 # miro
 
-Apollo-style continuous delivery of LLM inference to air-gapped NixOS sites. Read `PROJECT.md` first.
+Apollo-style continuous delivery of LLM inference to air-gapped NixOS sites.
 
 ## Layout
 
@@ -23,7 +23,6 @@ Apollo-style continuous delivery of LLM inference to air-gapped NixOS sites. Rea
 - Every bundle in both directions is signed. Sites verify Nix store signatures (`require-sigs = true`) and ed25519 manifest signatures.
 - Model weights stay outside the Nix store, stored content-addressed under `/var/lib/miro/models/<sha256>`.
 - Keep Go code small and readable. Prefer the standard library. Add dependencies only when they save real complexity.
-- Do not build items from the parked v2 list in `PROJECT.md` unless asked.
 
 ## Tests
 
