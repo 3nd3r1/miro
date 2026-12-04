@@ -12,6 +12,7 @@ Apollo-style continuous delivery of LLM inference to air-gapped NixOS sites.
 - `nix/`: NixOS modules (`agent.nix`, `inference.nix`), per-site configs (`sites/`), and `nixosTest` (`tests/e2e.nix`).
 - `evals/`: eval suites.
 - `keys/dev/`: dev-only keys, marked insecure.
+- `docs/`: technical documentation (`docs/architecture.md`).
 - `backlog/`: project board, managed with the `backlog` CLI.
 - `tools/`: repo tooling (`tools/bin/backlog`).
 
