@@ -1,39 +1,82 @@
-# miro
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/logo.svg">
+    <img src="docs/assets/logo.svg" alt="miro" width="260">
+  </picture>
+</p>
 
-Apollo-style continuous delivery of LLM inference to air-gapped NixOS sites.
+<p align="center">Deliver NixOS systems and GGUF models to air-gapped sites over a directory copy, with automatic rollback when health or eval checks fail.</p>
 
-Status: milestones `m-0` (skeleton), `m-1` (one full loop), `m-2` (signing and anti-replay), `m-3` (rollback), `m-4` (eval gate), `m-5` (fleet and dashboard), and `m-6` (E2E test) are done. Signed hub exports, `require-sigs = true` offline activation, monotonic sequence anti-replay, local llama.cpp inference, health-check and deterministic eval gates with automatic rollback, multi-site fleet configs (`site-a`, `site-b`, `site-c` across two GGUF models), signed status import, the `miro serve` HTML dashboard, and the 3-VM multi-site demo scenario (`e2e-demo`) all pass under `nix flake check`. Docs (`m-7`) are in progress. See [docs/architecture.md](docs/architecture.md) for the delivery loop, trust boundaries, agent state machine, and air-gap gotchas.
+## How it works
 
-## What works now
-
-- `miro build`, `miro export` (signing Nix binary cache closures, optional `--eval` suites, and `manifest.sig`), `miro import-status` (verifying `status.sig` per site and clearing terminal pending bundles), `miro status` (desired vs actual state, model/eval metadata, contact timestamps, eval summaries, and rollback reasons), and `miro serve` (live-reloading server-rendered HTML fleet dashboard at `/`, JSON at `/api/status`, readiness at `/healthz`) on the hub.
-- Three offline NixOS site configurations (`site-a`, `site-b`, `site-c`) with no NICs, no DNS, no NTP, empty Nix substituters, `require-sigs = true`, hub-only `trusted-public-keys`, distinct per-site dev keypairs, and two hub-fetched GGUF models (`qwen25-05b` and `smollm2-360m`).
-- `miro-agent reconcile` triggered by `miro-agent.path` with persisted pre-activation rollout state and crash recovery, health-check and deterministic temperature-0 eval gates (`internal/eval`, `evals/`), automatic rollback to the previous known-good NixOS generation on activation, health, or eval failure, and no-flap reruns.
-- Bidirectional stdlib ed25519 signing and verification (`manifest.sig` and `status.sig`) plus monotonic sequence anti-replay with idempotent handling for already-applied bundles.
-- Dev-only keypairs under `keys/dev/` (clearly marked insecure for local dev and VM tests).
-- Content-addressed GGUF weights under `/var/lib/miro/models/<sha256>` outside `/nix/store`, served by `llama-cpp` on `127.0.0.1:8080`.
-- Partial-copy detection by file size and SHA-256 checksum so incomplete transfers are deferred until complete.
-- Three NixOS VM checks in `flake.nix`: `site-a-smoke` (single offline inference VM), `e2e-loop` (hub VM + air-gapped `site-a` VM verifying signed delivery, passing eval gate, live `miro serve` dashboard, tampered manifest and replay rejections, hub rejection of tampered status, health-check failure rollback, and eval-gate failure rollback), and `e2e-demo` (3-VM multi-site demo with hub + air-gapped `site-a` and `site-b` establishing v1 `smollm2-360m`, upgrading to v2 `qwen25-05b` where `site-a` passes eval and `site-b` fails eval and rolls back to healthy v1, verifying the live `miro serve` dashboard, and rejecting a replayed `seq=1` bundle on `site-a`).
-
-## Planned next
-
-Docs: architecture diagram, quickstart, and air-gap gotchas (`m-7`).
-
-## Development and testing
-
-```sh
-nix-shell --run "make check"                   # golangci-lint + Go unit tests
-nix build .#checks.x86_64-linux.site-a-smoke -L # offline site inference VM test
-nix build .#checks.x86_64-linux.e2e-loop -L     # hub + air-gapped site courier loop test
-nix build .#checks.x86_64-linux.e2e-demo -L     # hub + 2 air-gapped sites demo scenario
-nix flake check                                 # run all flake checks
+```
+hub (connected)                                   site (air-gapped)
+miro export         ──▶  bundle dir (copy)  ──▶  miro-agent reconcile
+                         cache + model + eval     verify sigs -> switch -> health + eval
+miro import-status  ◀──  status dir         ◀──  commit or roll back
 ```
 
-Task board inside `nix-shell`:
+- Sites have no network interfaces, no DNS, no NTP, and no Nix substituters. Everything a site needs travels inside one bundle directory.
+- The hub signs the Nix binary cache and `manifest.json` with ed25519. On the site, `miro-agent` checks both signatures, file sizes, SHA-256 checksums, and a monotonic sequence number before touching the system.
+- Incomplete copies are deferred until every file matches the manifest, so a plain directory copy works without a transfer protocol.
+- Model weights stay outside `/nix/store` under `/var/lib/miro/models/<sha256>` and run locally on `llama-cpp` at `127.0.0.1:8080`.
+- After switching NixOS generations, `miro-agent` checks `/health` and runs the bundle's temperature-0 eval suite. If either fails, or if the machine reboots mid-rollout, it rolls back to the previous generation and writes a signed status bundle.
+
+The state machine and air-gap gotchas are in [docs/architecture.md](docs/architecture.md).
+
+## Commands
+
+Hub CLI (`cmd/miro/`):
 
 ```sh
-backlog board
+miro build site-a
+miro export \
+  --model <path-to-gguf> \
+  --eval evals/basic.json \
+  --hub-key keys/dev/hub.key \
+  --nix-key keys/dev/nix-cache.sec \
+  site-a ./bundle-out
+miro import-status --site-keys-dir keys/dev ./status-dir
+miro status
+miro serve
 ```
+
+`miro serve` starts a local HTML dashboard on `http://127.0.0.1:8090` (JSON at `/api/status`, readiness at `/healthz`).
+
+On each site, `miro-agent.path` watches `/var/lib/miro/transfer/inbound` and runs `miro-agent reconcile` whenever a bundle lands there.
+
+## Run it
+
+```sh
+nix-shell --run "make check"                     # golangci-lint and Go unit tests
+nix build .#checks.x86_64-linux.site-a-smoke -L  # offline site running llama-cpp
+nix build .#checks.x86_64-linux.e2e-loop -L      # hub + site-a: signing, replay, health and eval rollbacks
+nix build .#checks.x86_64-linux.e2e-demo -L      # hub + site-a + site-b rollout and dashboard
+nix flake check                                  # run all checks
+```
+
+`e2e-demo` boots a hub VM and two air-gapped site VMs (`site-a`, `site-b`). Both start on `smollm2-360m` and then receive an upgrade to `qwen25-05b`: `site-a` passes eval and commits, `site-b` fails eval and rolls back to `smollm2-360m`, the hub dashboard shows both outcomes, and a replayed bundle on `site-a` is rejected.
+
+## What is real
+
+Everything in the loop above runs end to end in the VM checks, including signed `nix copy` (`require-sigs = true`), generation switching, rollback, and local CPU `llama-cpp` inference.
+
+Keys under `keys/dev/` are committed for local runs and VM tests and are insecure. The VM tests copy bundles between VMs with the NixOS test driver instead of USB media, and `nix/models.nix` uses small CPU-only GGUF models. Automatic garbage collection of old NixOS generations and unused model files is not built yet.
+
+## Repo
+
+| Path | What |
+|---|---|
+| `cmd/miro/` | Hub CLI and `miro serve` dashboard |
+| `cmd/miro-agent/` | Offline site agent |
+| `internal/bundle/` | Manifest schema, ed25519 signing, checksums |
+| `internal/status/` | Signed status bundle format |
+| `internal/eval/` | Deterministic temperature-0 eval runner |
+| `nix/` | NixOS modules, site configs (`site-a`, `site-b`, `site-c`), and VM tests |
+| `evals/` | JSON eval suites |
+| `keys/dev/` | Insecure dev keys for local runs and VM tests |
+| `docs/` | Architecture doc and logo assets |
 
 ## License
 
