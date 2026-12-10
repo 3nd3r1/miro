@@ -1,0 +1,146 @@
+{
+  "sites": {
+    "site-a": {
+      "site_id": "site-a",
+      "last_exported_sequence": 2,
+      "desired": {
+        "sequence": 2,
+        "bundle_id": "site-a-seq-0002",
+        "system_path": "/nix/store/rbyipwrxx5fcd2c1g49pp551liyr3ll2-nixos-system-site-a-26.11.20261121.2786a2a",
+        "model_name": "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+        "model_sha256": "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db",
+        "eval_suite": "basic-smoke",
+        "exported_at": "2026-12-09T14:10:00Z"
+      },
+      "actual": {
+        "last_applied_sequence": 2,
+        "current_system": "/nix/store/rbyipwrxx5fcd2c1g49pp551liyr3ll2-nixos-system-site-a-26.11.20261121.2786a2a",
+        "current_generation": 2,
+        "current_model_sha256": "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db",
+        "health": {
+          "healthy": true,
+          "message": "ok"
+        },
+        "eval_result": {
+          "suite": "basic-smoke",
+          "passed": true,
+          "passed_cases": 2,
+          "total_cases": 2,
+          "pass_rate": 1,
+          "pass_threshold": 1,
+          "cases": [
+            {
+              "name": "capital-france",
+              "passed": true,
+              "output": "Paris"
+            },
+            {
+              "name": "simple-math",
+              "passed": true,
+              "output": "4"
+            }
+          ]
+        },
+        "rollout_events": [
+          {
+            "sequence": 1,
+            "bundle_id": "site-a-seq-0001",
+            "target_system": "/nix/store/9k2v1x4m8q7n3p6w0z5b2c8d1f4g7h9j-nixos-system-site-a-26.11.20261121.2786a2a",
+            "model_sha256": "48ab3034d0dd401fbc721eb1df3217902fee7dab9078992d66431f09b7750201",
+            "outcome": "applied"
+          },
+          {
+            "sequence": 2,
+            "bundle_id": "site-a-seq-0002",
+            "target_system": "/nix/store/rbyipwrxx5fcd2c1g49pp551liyr3ll2-nixos-system-site-a-26.11.20261121.2786a2a",
+            "model_sha256": "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db",
+            "outcome": "applied"
+          },
+          {
+            "sequence": 1,
+            "bundle_id": "site-a-seq-0001",
+            "outcome": "rejected",
+            "reason": "replayed or stale sequence 1 <= last applied 2"
+          }
+        ],
+        "agent_log_tail": [
+          "applying bundle site-a-seq-0001 (seq=1 system=/nix/store/9k2v1x4m8q7n3p6w0z5b2c8d1f4g7h9j-nixos-system-site-a-26.11.20261121.2786a2a)",
+          "eval gate passed: suite=smoke-v1 passed=1/1",
+          "applied bundle site-a-seq-0001 (gen=1)",
+          "applying bundle site-a-seq-0002 (seq=2 system=/nix/store/rbyipwrxx5fcd2c1g49pp551liyr3ll2-nixos-system-site-a-26.11.20261121.2786a2a)",
+          "eval gate passed: suite=basic-smoke passed=2/2",
+          "applied bundle site-a-seq-0002 (gen=2)",
+          "rejected bundle site-a-seq-0001: replayed or stale sequence 1 <= last applied 2"
+        ],
+        "imported_at": "2026-12-09T14:18:42Z"
+      }
+    },
+    "site-b": {
+      "site_id": "site-b",
+      "last_exported_sequence": 2,
+      "desired": {
+        "sequence": 2,
+        "bundle_id": "site-b-seq-0002",
+        "system_path": "/nix/store/ifl9fjykldzgf4ingkgrjz5vc72blvdc-nixos-system-site-b-26.11.20261121.2786a2a",
+        "model_name": "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+        "model_sha256": "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db",
+        "eval_suite": "failing-gate",
+        "exported_at": "2026-12-09T14:10:05Z"
+      },
+      "actual": {
+        "last_applied_sequence": 1,
+        "current_system": "/nix/store/3m8p5q2w9x7c4v1b6n0z2k5j8h3g6f9d-nixos-system-site-b-26.11.20261121.2786a2a",
+        "current_generation": 3,
+        "current_model_sha256": "48ab3034d0dd401fbc721eb1df3217902fee7dab9078992d66431f09b7750201",
+        "health": {
+          "healthy": true,
+          "message": "ok"
+        },
+        "eval_result": {
+          "suite": "failing-gate",
+          "passed": false,
+          "passed_cases": 0,
+          "total_cases": 1,
+          "pass_rate": 0,
+          "pass_threshold": 1,
+          "cases": [
+            {
+              "name": "impossible-token",
+              "passed": false,
+              "output": "PONG",
+              "reason": "output did not contain \"MIRO_IMPOSSIBLE_EXPECTED_TOKEN_9999\""
+            }
+          ]
+        },
+        "rollout_events": [
+          {
+            "sequence": 1,
+            "bundle_id": "site-b-seq-0001",
+            "target_system": "/nix/store/3m8p5q2w9x7c4v1b6n0z2k5j8h3g6f9d-nixos-system-site-b-26.11.20261121.2786a2a",
+            "model_sha256": "48ab3034d0dd401fbc721eb1df3217902fee7dab9078992d66431f09b7750201",
+            "outcome": "applied"
+          },
+          {
+            "sequence": 2,
+            "bundle_id": "site-b-seq-0002",
+            "target_system": "/nix/store/ifl9fjykldzgf4ingkgrjz5vc72blvdc-nixos-system-site-b-26.11.20261121.2786a2a",
+            "model_sha256": "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db",
+            "outcome": "rolled_back",
+            "reason": "eval gate failed: suite failing-gate passed 0/1 (0% < 100%)"
+          }
+        ],
+        "agent_log_tail": [
+          "applying bundle site-b-seq-0001 (seq=1 system=/nix/store/3m8p5q2w9x7c4v1b6n0z2k5j8h3g6f9d-nixos-system-site-b-26.11.20261121.2786a2a)",
+          "eval gate passed: suite=smoke-v1 passed=1/1",
+          "applied bundle site-b-seq-0001 (gen=1)",
+          "applying bundle site-b-seq-0002 (seq=2 system=/nix/store/ifl9fjykldzgf4ingkgrjz5vc72blvdc-nixos-system-site-b-26.11.20261121.2786a2a)",
+          "eval case impossible-token failed: output did not contain \"MIRO_IMPOSSIBLE_EXPECTED_TOKEN_9999\" (output=\"PONG\")",
+          "eval gate failed: suite=failing-gate passed=0/1 threshold=100%",
+          "rolling back bundle site-b-seq-0002 (seq=2): eval gate failed: suite failing-gate passed 0/1 (0% < 100%)",
+          "rolled back bundle site-b-seq-0002 to /nix/store/3m8p5q2w9x7c4v1b6n0z2k5j8h3g6f9d-nixos-system-site-b-26.11.20261121.2786a2a (gen=3)"
+        ],
+        "imported_at": "2026-12-09T14:15:19Z"
+      }
+    }
+  }
+}
